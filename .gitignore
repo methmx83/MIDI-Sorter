@@ -8,3 +8,8 @@ coverage/
 !.env.example
 public/soundfonts/*.sf2
 public/soundfonts/*.SF2
+ml/__pycache__/
+ml/.ui_state.json
+ml/.torch_cache/
+ml/.build_jobs/
+*.pyc

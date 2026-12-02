@@ -2,23 +2,29 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowUpDown,
+  Cpu,
   Database,
   Filter,
   FolderOpen,
   MousePointerClick,
+  Music2,
   PanelRightClose,
   PanelRightOpen,
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { BatchTrainingExportModal } from './components/BatchTrainingExportModal';
+import { DatasetTab } from './components/DatasetTab';
 import { ExportCleanupModal } from './components/ExportCleanupModal';
 import { FileListPane, type SortMode } from './components/FileListPane';
+import { GenerateTab } from './components/GenerateTab';
 import { InspectorSidebar, type InspectorTab } from './components/InspectorSidebar';
 import { MidiPianoRoll } from './components/MidiPianoRoll';
+import { TrainingTab } from './components/TrainingTab';
 import { TrainingTxtModal } from './components/TrainingTxtModal';
 import type {
   FieldProvenance,
@@ -84,7 +90,7 @@ import {
   serializeMetadataSidecarTxt,
 } from './utils/metadataSidecar';
 import { getGmProgramName } from './utils/midiConstants';
-import { detectMidiDuplicates } from './utils/midiDuplicates';
+import { detectMidiDuplicates, type DuplicateMatchInfo } from './utils/midiDuplicates';
 import { createDemoMidiFiles, parseMidiBuffer } from './utils/midiParser';
 import { WebMidiPlayer, type MidiPlaybackState } from './utils/midiPlayer';
 import {
@@ -106,6 +112,7 @@ type FilterMode =
 
 const PROTECT_ORIGINALS_STORAGE_KEY = 'midi_sorter_protect_originals_v1';
 const INSPECTOR_OPEN_STORAGE_KEY = 'midi_sorter_inspector_open_v1';
+const LARGE_SORTER_FOLDER_THRESHOLD = 1000;
 
 function loadProtectOriginalsPref(): boolean {
   try {
@@ -129,6 +136,13 @@ function loadInspectorOpenPref(): boolean {
 }
 
 export default function App() {
+  const [workspaceTab, setWorkspaceTab] = useState<'sorter' | 'dataset' | 'training' | 'generate'>('sorter');
+  const [datasetTabMounted, setDatasetTabMounted] = useState<boolean>(false);
+  const [trainingTabMounted, setTrainingTabMounted] = useState<boolean>(false);
+  const [generateTabMounted, setGenerateTabMounted] = useState<boolean>(false);
+  const [trainingActive, setTrainingActive] = useState<boolean>(false);
+  const [generatedPreviewEntry, setGeneratedPreviewEntry] = useState<MidiFileEntry | null>(null);
+
   const [entries, setEntries] = useState<MidiFileEntry[]>([]);
   const [folderName, setFolderName] = useState<string>('');
   const [rootDirHandle, setRootDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
@@ -147,6 +161,7 @@ export default function App() {
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => loadInspectorOpenPref());
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('metadata');
   const [isDragOverWindow, setIsDragOverWindow] = useState<boolean>(false);
+  const [folderScanCount, setFolderScanCount] = useState<number | null>(null);
   const [parseProgress, setParseProgress] = useState<{ done: number; total: number } | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [cleanupModalOpen, setCleanupModalOpen] = useState<boolean>(false);
@@ -260,6 +275,7 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const parseRunIdRef = useRef<number>(0);
+  const onDemandParsingIdsRef = useRef<Set<string>>(new Set());
   const entriesRef = useRef<MidiFileEntry[]>([]);
   entriesRef.current = entries;
   const abbreviationsRef = useRef<LibraryAbbreviation[]>(abbreviations);
@@ -287,35 +303,8 @@ export default function App() {
     };
   }, []);
 
-  // Load folder result and parse all MIDI files incrementally without blocking UI
-  const applyLoadedFolder = useCallback(async (result: LoadedFolderResult) => {
-    parseRunIdRef.current += 1;
-    const runId = parseRunIdRef.current;
-
-    playerRef.current?.stop();
-    setErrorBanner(null);
-    setFolderName(result.folderName);
-    setRootDirHandle(result.rootDirHandle);
-    setCanWriteToDisk(result.canWriteToDisk);
-    setFilterMode('all');
-    setSearchQuery('');
-
-    if (result.entries.length === 0) {
-      setEntries([]);
-      setSelectedId(null);
-      setParseProgress(null);
-      setErrorBanner('Im ausgewählten Ordner wurden keine .mid- oder .midi-Dateien gefunden.');
-      return;
-    }
-
-    const initialEntries = result.entries;
-    const firstId = initialEntries[0].id;
-    setEntries(initialEntries);
-    setSelectedId(firstId);
-    setParseProgress({ done: 0, total: initialEntries.length });
-
-    // Parse first file immediately for instant right-pane preview
-    const parseSingle = async (item: MidiFileEntry): Promise<MidiFileEntry> => {
+  const parseSingleEntry = useCallback(
+    async (item: MidiFileEntry, activeFolderName: string): Promise<MidiFileEntry> => {
       try {
         const fileObj = item.file || (await item.fileHandle?.getFile());
         if (!fileObj) return { ...item, parseError: 'Datei nicht lesbar' };
@@ -330,6 +319,8 @@ export default function App() {
         const baseEntry: MidiFileEntry = {
           ...item,
           file: fileObj,
+          sizeBytes: fileObj.size,
+          lastModified: fileObj.lastModified,
           parsed,
           sha256,
           originalSha256: sha256,
@@ -338,7 +329,7 @@ export default function App() {
           baseEntry,
           sidecarText,
           abbreviationsRef.current,
-          result.folderName
+          activeFolderName
         );
         return {
           ...baseEntry,
@@ -355,7 +346,7 @@ export default function App() {
           errorEntry,
           sidecarText,
           abbreviationsRef.current,
-          result.folderName
+          activeFolderName
         );
         return {
           ...errorEntry,
@@ -363,49 +354,96 @@ export default function App() {
           datasetMeta: meta,
         };
       }
-    };
+    },
+    []
+  );
 
-    const firstParsed = await parseSingle(initialEntries[0]);
-    if (parseRunIdRef.current !== runId) return;
+  // Load folder result and parse MIDI files (on-demand for large >1000-file folders to avoid UI freeze)
+  const applyLoadedFolder = useCallback(
+    async (result: LoadedFolderResult) => {
+      parseRunIdRef.current += 1;
+      const runId = parseRunIdRef.current;
+      onDemandParsingIdsRef.current.clear();
 
-    const working = [...initialEntries];
-    working[0] = firstParsed;
-    setEntries([...working]);
-    setParseProgress({ done: 1, total: working.length });
+      playerRef.current?.stop();
+      setErrorBanner(null);
+      setFolderName(result.folderName);
+      setRootDirHandle(result.rootDirHandle);
+      setCanWriteToDisk(result.canWriteToDisk);
+      setFilterMode('all');
+      setSearchQuery('');
 
-    // Parse remaining files in non-blocking batches
-    const BATCH_SIZE = 20;
-    for (let i = 1; i < working.length; i += BATCH_SIZE) {
-      if (parseRunIdRef.current !== runId) return;
-      const slice = working.slice(i, i + BATCH_SIZE);
-      const parsedBatch = await Promise.all(slice.map(parseSingle));
-      if (parseRunIdRef.current !== runId) return;
-
-      for (let j = 0; j < parsedBatch.length; j++) {
-        working[i + j] = parsedBatch[j];
+      if (result.entries.length === 0) {
+        setEntries([]);
+        setSelectedId(null);
+        setParseProgress(null);
+        setErrorBanner('Im ausgewählten Ordner wurden keine .mid- oder .midi-Dateien gefunden.');
+        return;
       }
+
+      const initialEntries = result.entries;
+      const firstId = initialEntries[0].id;
+      const isLargeFolder = initialEntries.length > LARGE_SORTER_FOLDER_THRESHOLD;
+
+      setEntries(initialEntries);
+      setSelectedId(firstId);
+      setParseProgress(isLargeFolder ? null : { done: 0, total: initialEntries.length });
+
+      // Parse first file immediately for instant right-pane preview
+      const firstParsed = await parseSingleEntry(initialEntries[0], result.folderName);
+      if (parseRunIdRef.current !== runId) return;
+
+      const working = [...initialEntries];
+      working[0] = firstParsed;
       setEntries([...working]);
-      setParseProgress({
-        done: Math.min(working.length, i + BATCH_SIZE),
-        total: working.length,
-      });
 
-      await new Promise((r) => window.setTimeout(r, 0));
-    }
+      // For huge libraries (e.g. 38,252 Library MIDIs), skip bulk background parsing & parse on click
+      if (isLargeFolder) {
+        setParseProgress(null);
+        return;
+      }
 
-    if (parseRunIdRef.current === runId) {
-      setParseProgress(null);
-    }
-  }, []);
+      setParseProgress({ done: 1, total: working.length });
+
+      // Parse remaining files in non-blocking batches
+      const BATCH_SIZE = 40;
+      for (let i = 1; i < working.length; i += BATCH_SIZE) {
+        if (parseRunIdRef.current !== runId) return;
+        const slice = working.slice(i, i + BATCH_SIZE);
+        const parsedBatch = await Promise.all(
+          slice.map((entry) => parseSingleEntry(entry, result.folderName))
+        );
+        if (parseRunIdRef.current !== runId) return;
+
+        for (let j = 0; j < parsedBatch.length; j++) {
+          working[i + j] = parsedBatch[j];
+        }
+        setEntries([...working]);
+        setParseProgress({
+          done: Math.min(working.length, i + BATCH_SIZE),
+          total: working.length,
+        });
+
+        await new Promise((r) => window.setTimeout(r, 0));
+      }
+
+      if (parseRunIdRef.current === runId) {
+        setParseProgress(null);
+      }
+    },
+    [parseSingleEntry]
+  );
 
   const handleOpenFolderClick = async () => {
     setErrorBanner(null);
     if (canUseNativeDirectoryPicker()) {
       try {
-        const result = await pickFolderNative();
+        const result = await pickFolderNative((count) => setFolderScanCount(count));
+        setFolderScanCount(null);
         await applyLoadedFolder(result);
         return;
       } catch (err) {
+        setFolderScanCount(null);
         if (err instanceof DOMException && err.name === 'AbortError') {
           return;
         }
@@ -497,8 +535,15 @@ export default function App() {
     };
   }, [draggingSplit, inspectorOpen, leftWidthPx, rightWidthPx]);
 
-  // Duplicate & variant fingerprinting across all parsed files
-  const duplicateMap = useMemo(() => detectMidiDuplicates(entries), [entries]);
+  const isLargeFolderLazyMode = entries.length > LARGE_SORTER_FOLDER_THRESHOLD;
+
+  // Duplicate & variant fingerprinting (deferred until batch parsing finishes; disabled in >1000-file fast mode)
+  const duplicateMap = useMemo(() => {
+    if (parseProgress !== null || isLargeFolderLazyMode) {
+      return new Map<string, DuplicateMatchInfo>();
+    }
+    return detectMidiDuplicates(entries);
+  }, [entries, parseProgress, isLargeFolderLazyMode]);
 
   // Counts & Filtered/Sorted list
   const stats = useMemo(() => {
@@ -624,6 +669,15 @@ export default function App() {
       return true;
     });
 
+    const useFastNameCompare = filtered.length > LARGE_SORTER_FOLDER_THRESHOLD;
+    if (sortMode === 'name' && useFastNameCompare) {
+      // Entries are already sorted by relativePath on folder load
+      return filtered;
+    }
+    if (sortMode === 'name_desc' && useFastNameCompare) {
+      return [...filtered].reverse();
+    }
+
     const sorted = [...filtered];
     sorted.sort((a, b) => {
       if (sortMode === 'name_desc') {
@@ -685,6 +739,11 @@ export default function App() {
           if (da.similarity !== db.similarity) return db.similarity - da.similarity;
         }
       }
+      if (useFastNameCompare) {
+        const la = a.relativePath.toLowerCase();
+        const lb = b.relativePath.toLowerCase();
+        return la < lb ? -1 : la > lb ? 1 : 0;
+      }
       return a.relativePath.localeCompare(b.relativePath, 'de', { sensitivity: 'base' });
     });
 
@@ -696,10 +755,38 @@ export default function App() {
     [entries, selectedId]
   );
 
-  // Sync audio player when selected file changes
+  // On-demand single-file parsing when selecting an unparsed file (instant clicks even in 38,000+ file folders)
   useEffect(() => {
-    playerRef.current?.load(selectedEntry?.parsed ?? null, autoPlay);
-  }, [selectedEntry?.id, selectedEntry?.parsed, autoPlay]);
+    if (!selectedEntry || selectedEntry.parsed || selectedEntry.parseError) return;
+    if (onDemandParsingIdsRef.current.has(selectedEntry.id)) return;
+    const runId = parseRunIdRef.current;
+    const targetId = selectedEntry.id;
+    onDemandParsingIdsRef.current.add(targetId);
+
+    void parseSingleEntry(selectedEntry, folderNameRef.current)
+      .then((parsedEntry) => {
+        onDemandParsingIdsRef.current.delete(targetId);
+        if (parseRunIdRef.current !== runId) return;
+        setEntries((prev) => {
+          const idx = prev.findIndex((e) => e.id === targetId);
+          if (idx < 0) return prev;
+          const next = [...prev];
+          next[idx] = parsedEntry;
+          return next;
+        });
+      })
+      .catch(() => {
+        onDemandParsingIdsRef.current.delete(targetId);
+      });
+  }, [selectedEntry, parseSingleEntry]);
+
+  const activePlayerEntry =
+    workspaceTab === 'generate' ? generatedPreviewEntry : selectedEntry;
+
+  // Sync audio player when selected file (or active tab) changes
+  useEffect(() => {
+    playerRef.current?.load(activePlayerEntry?.parsed ?? null, autoPlay);
+  }, [activePlayerEntry?.id, activePlayerEntry?.parsed, autoPlay]);
 
   const handleSelect = useCallback((id: string) => {
     setSelectedId(id);
@@ -984,7 +1071,22 @@ export default function App() {
       ) {
         return;
       }
-      if (cleanupModalOpen || trainingTxtOpen || batchExportModal.open || visibleEntries.length === 0) return;
+      if (workspaceTab === 'generate') {
+        if (e.key === ' ' && generatedPreviewEntry?.parsed) {
+          e.preventDefault();
+          playerRef.current?.toggle();
+        }
+        return;
+      }
+      if (
+        workspaceTab !== 'sorter' ||
+        cleanupModalOpen ||
+        trainingTxtOpen ||
+        batchExportModal.open ||
+        visibleEntries.length === 0
+      ) {
+        return;
+      }
 
       const curIdx = visibleEntries.findIndex((item) => item.id === selectedId);
 
@@ -1023,6 +1125,8 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    workspaceTab,
+    generatedPreviewEntry,
     cleanupModalOpen,
     trainingTxtOpen,
     batchExportModal.open,
@@ -1349,15 +1453,86 @@ export default function App() {
         onChange={handleFallbackFolderInput}
       />
 
-      {/* Clean Top Bar (Brand/Folder + Global Actions + Inspector Toggle) */}
+      {/* Clean Top Bar (Brand + Workspace Tabs + Sorter Actions) */}
       <header className="h-[48px] px-4 bg-[#1a1d22] border-b border-[#292f38] flex items-center justify-between gap-4 shrink-0">
-        {/* Left: Brand Title & Active Folder */}
+        {/* Left: Brand Title, Workspace Mode Tabs & Active Folder */}
         <div className="flex items-center gap-3 min-w-0">
           <span className="text-[15px] font-semibold tracking-tight text-white whitespace-nowrap">
             MIDI Sorter
           </span>
-          {folderName && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-[#8f98a6] truncate max-w-[320px]">
+
+          {/* Top-Level Workspace Switcher */}
+          <nav
+            aria-label="Arbeitsbereiche"
+            className="inline-flex items-center p-0.5 rounded-md bg-[#121519] border border-[#2a313c] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setWorkspaceTab('sorter')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                workspaceTab === 'sorter'
+                  ? 'bg-[#253344] text-white shadow-sm'
+                  : 'text-[#8e98a7] hover:text-[#dce4ef]'
+              }`}
+            >
+              <Music2 className="w-3.5 h-3.5 text-[#5eb1e6]" />
+              Sorter
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDatasetTabMounted(true);
+                setWorkspaceTab('dataset');
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                workspaceTab === 'dataset'
+                  ? 'bg-[#253344] text-white shadow-sm'
+                  : 'text-[#8e98a7] hover:text-[#dce4ef]'
+              }`}
+            >
+              <Database className="w-3.5 h-3.5 text-[#5eb1e6]" />
+              Datensatz
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTrainingTabMounted(true);
+                setWorkspaceTab('training');
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                workspaceTab === 'training'
+                  ? 'bg-[#253344] text-white shadow-sm'
+                  : 'text-[#8e98a7] hover:text-[#dce4ef]'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5 text-[#5eb1e6]" />
+              Training
+              {trainingActive && (
+                <span
+                  className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
+                  title="Training läuft auf der GPU"
+                />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setGenerateTabMounted(true);
+                setWorkspaceTab('generate');
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                workspaceTab === 'generate'
+                  ? 'bg-[#253344] text-white shadow-sm'
+                  : 'text-[#8e98a7] hover:text-[#dce4ef]'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#5eb1e6]" />
+              Generieren
+            </button>
+          </nav>
+
+          {workspaceTab === 'sorter' && folderName && (
+            <span className="inline-flex items-center gap-1.5 text-xs text-[#8f98a6] truncate max-w-[300px]">
               <span aria-hidden="true">/</span>
               <span className="truncate text-[#cfd6e0]" title={folderName}>
                 {folderName}
@@ -1366,7 +1541,8 @@ export default function App() {
           )}
         </div>
 
-        {/* Right: Calm Global Actions */}
+        {/* Right: Calm Global Actions (Sorter-specific when in Sorter tab) */}
+        {workspaceTab === 'sorter' ? (
         <div className="flex items-center gap-2 shrink-0">
           {entries.length > 0 && (
             <button
@@ -1416,11 +1592,14 @@ export default function App() {
           )}
           <button
             type="button"
+            disabled={folderScanCount !== null}
             onClick={handleOpenFolderClick}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-[#3675a3] hover:bg-[#4187ba] text-white transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-[#3675a3] hover:bg-[#4187ba] disabled:opacity-70 text-white transition-colors whitespace-nowrap shrink-0"
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            Ordner wählen
+            {folderScanCount !== null
+              ? `Lese Ordner… (${folderScanCount.toLocaleString('de-DE')})`
+              : 'Ordner wählen'}
           </button>
           {entries.length > 0 && (
             <button
@@ -1442,10 +1621,19 @@ export default function App() {
             </button>
           )}
         </div>
+        ) : (
+          <div className="text-xs text-[#8893a3] hidden sm:block">
+            {workspaceTab === 'dataset'
+              ? 'Auftakt-AI-MIDI · Datensatz & Token-Inspektor'
+              : workspaceTab === 'training'
+              ? 'Auftakt-AI-MIDI · PyTorch Transformer Training'
+              : 'Auftakt-AI-MIDI · MIDI generieren & in Piano-Roll anhören'}
+          </div>
+        )}
       </header>
 
       {/* Error banner if empty folder or read issue */}
-      {errorBanner && (
+      {workspaceTab === 'sorter' && errorBanner && (
         <div className="px-4 py-2 bg-amber-950/40 border-b border-amber-800/50 text-xs text-amber-200 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -1461,7 +1649,70 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content: Empty State or Resizable Split Workspace */}
+      {/* Datensatz-Tab (lazy mounted, bleibt beim Tab-Wechsel erhalten) */}
+      {datasetTabMounted && (
+        <div className={workspaceTab === 'dataset' ? 'flex-1 flex flex-col min-h-0 overflow-hidden' : 'hidden'}>
+          <DatasetTab />
+        </div>
+      )}
+
+      {/* Training-Tab (lazy mounted, bleibt beim Tab-Wechsel erhalten) */}
+      {trainingTabMounted && (
+        <div className={workspaceTab === 'training' ? 'flex-1 flex flex-col min-h-0 overflow-hidden' : 'hidden'}>
+          <TrainingTab
+            onTrainingActiveChange={setTrainingActive}
+            onJumpToDatasetTab={() => {
+              setDatasetTabMounted(true);
+              setWorkspaceTab('dataset');
+            }}
+          />
+        </div>
+      )}
+
+      {/* Generieren-Tab (mit Live Piano-Roll & SF2 SoundFont-Player) */}
+      {generateTabMounted && (
+        <div className={workspaceTab === 'generate' ? 'flex-1 flex flex-col min-h-0 overflow-hidden' : 'hidden'}>
+          <GenerateTab
+            previewEntry={generatedPreviewEntry}
+            onChangePreviewEntry={setGeneratedPreviewEntry}
+            playback={playback}
+            autoPlay={autoPlay}
+            onToggleAutoPlay={() => setAutoPlay((v) => !v)}
+            onPlayPause={() => playerRef.current?.toggle()}
+            onSeek={(sec) => playerRef.current?.seek(sec)}
+            onVolumeChange={(vol) => playerRef.current?.setVolume(vol)}
+            onTempoChange={(bpm) => playerRef.current?.setPlaybackBpm(bpm)}
+            onSelectMidiOutput={(id) => playerRef.current?.setMidiOutput(id)}
+            onRefreshMidiOutputs={() => playerRef.current?.refreshMidiOutputs()}
+            onChangeMidiChannelRouting={(routing) =>
+              playerRef.current?.setMidiChannelRouting(routing)
+            }
+            onMidiPanic={() => playerRef.current?.panicMidi()}
+            onLoadSoundFont={(file) => void playerRef.current?.loadSoundFontFile(file)}
+            onUnloadSoundFont={() => playerRef.current?.unloadSoundFont()}
+            onSelectSoundFontSource={(id) =>
+              void playerRef.current?.selectSoundFontSource(id)
+            }
+            onRefreshSoundFontLibrary={() =>
+              void playerRef.current?.refreshSoundFontLibrary()
+            }
+            onSelectSf2Preset={(id) => playerRef.current?.setSf2Preset(id)}
+            onToggleReverb={() =>
+              playerRef.current?.setReverbEnabled(!playback.reverbEnabled)
+            }
+            onToggleTrackMute={(idx) => playerRef.current?.toggleTrackMute(idx)}
+            onToggleTrackSolo={(idx) => playerRef.current?.toggleTrackSolo(idx)}
+            onClearTrackMuteSolo={() => playerRef.current?.clearTrackMuteSolo()}
+            onJumpToTrainingTab={() => {
+              setTrainingTabMounted(true);
+              setWorkspaceTab('training');
+            }}
+          />
+        </div>
+      )}
+
+      {/* Main Sorter Content: Empty State or Resizable Split Workspace */}
+      <div className={workspaceTab === 'sorter' ? 'flex-1 flex flex-col min-h-0 overflow-hidden' : 'hidden'}>
       {entries.length === 0 ? (
         <main className="flex-1 flex items-center justify-center p-6 bg-[#16181c]">
           <div className="w-full max-w-2xl rounded-lg bg-[#1d2026] border border-[#2c323c] p-8 text-center space-y-6">
@@ -1483,11 +1734,14 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
               <button
                 type="button"
+                disabled={folderScanCount !== null}
                 onClick={handleOpenFolderClick}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded bg-[#3675a3] hover:bg-[#4187ba] text-sm font-medium text-white transition-colors"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded bg-[#3675a3] hover:bg-[#4187ba] disabled:opacity-70 text-sm font-medium text-white transition-colors"
               >
                 <FolderOpen className="w-4 h-4" />
-                MIDI-Ordner auswählen
+                {folderScanCount !== null
+                  ? `Lese Ordner… (${folderScanCount.toLocaleString('de-DE')} MIDIs)`
+                  : 'MIDI-Ordner auswählen'}
               </button>
               <button
                 type="button"
@@ -1590,7 +1844,7 @@ export default function App() {
                 <div className="text-[11px] text-[#838d9b] font-mono tabular-nums truncate">
                   {parseProgress
                     ? `Analysiere ${parseProgress.done} / ${parseProgress.total}...`
-                    : `${visibleEntries.length} / ${entries.length} Dateien`}
+                    : `${visibleEntries.length.toLocaleString('de-DE')} / ${entries.length.toLocaleString('de-DE')} Dateien`}
                 </div>
 
                 <button
@@ -1608,6 +1862,28 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {isLargeFolderLazyMode && (
+              <div className="px-2.5 py-2 bg-[#161c27] border-b border-violet-700/45 text-[11px] text-[#c7d4eb] space-y-1.5 shrink-0">
+                <div className="leading-snug">
+                  <strong className="text-violet-200">Schnellmodus aktiv:</strong> Bei{' '}
+                  {entries.length.toLocaleString('de-DE')} Dateien wird immer erst die angeklickte
+                  MIDI analysiert. Fürs KI-Training &amp; Duplikat-Filter nutze den{' '}
+                  <strong>Datensatz</strong>-Tab.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDatasetTabMounted(true);
+                    setWorkspaceTab('dataset');
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-2 py-1 rounded bg-violet-900/50 hover:bg-violet-800/60 border border-violet-600/50 text-violet-100 font-medium transition-colors"
+                >
+                  <Database className="w-3 h-3" />
+                  Zum Datensatz-Tab (Multi-Core Library)
+                </button>
+              </div>
+            )}
 
             <FileListPane
               entries={visibleEntries}
@@ -1735,9 +2011,10 @@ export default function App() {
           )}
         </main>
       )}
+      </div>
 
       {/* Drag & Drop Full-Window Overlay */}
-      {isDragOverWindow && (
+      {workspaceTab === 'sorter' && isDragOverWindow && (
         <div className="fixed inset-0 z-50 bg-[#12161b]/85 border-2 border-dashed border-[#4ea1d3] flex items-center justify-center pointer-events-none">
           <div className="px-6 py-5 rounded-lg bg-[#1d2229] border border-[#384352] text-center space-y-2">
             <Upload className="w-8 h-8 text-[#5eb1e6] mx-auto" />

@@ -33,10 +33,21 @@ export function canUseNativeDirectoryPicker(): boolean {
   }
 }
 
+function compareRelativePaths(a: MidiFileEntry, b: MidiFileEntry, useFast: boolean): number {
+  if (useFast) {
+    const la = a.relativePath.toLowerCase();
+    const lb = b.relativePath.toLowerCase();
+    return la < lb ? -1 : la > lb ? 1 : 0;
+  }
+  return a.relativePath.localeCompare(b.relativePath, 'de', { sensitivity: 'base' });
+}
+
 async function scanDirectoryHandle(
   dirHandle: FileSystemDirectoryHandle,
   prefix: string,
-  out: MidiFileEntry[]
+  out: MidiFileEntry[],
+  onProgress?: (count: number) => void,
+  state?: { lastReported: number }
 ): Promise<void> {
   const iter = (
     dirHandle as unknown as { values: () => AsyncIterable<FileSystemHandle> }
@@ -49,16 +60,14 @@ async function scanDirectoryHandle(
     if (handle.kind === 'file') {
       if (isMidiFilename(handle.name)) {
         const fileHandle = handle as FileSystemFileHandle;
-        const file = await fileHandle.getFile();
         const relativePath = prefix ? `${prefix}/${handle.name}` : handle.name;
         dirMidiEntries.push({
-          id: `${relativePath}::${file.size}::${file.lastModified}`,
+          id: relativePath,
           name: handle.name,
           relativePath,
           folderPath: prefix,
-          sizeBytes: file.size,
-          lastModified: file.lastModified,
-          file,
+          sizeBytes: 0,
+          lastModified: 0,
           fileHandle,
           parentDirHandle: dirHandle,
           parsed: null,
@@ -94,12 +103,19 @@ async function scanDirectoryHandle(
     out.push(entry);
   }
 
+  if (onProgress && state && out.length - state.lastReported >= 250) {
+    state.lastReported = out.length;
+    onProgress(out.length);
+  }
+
   for (const sub of subDirs) {
-    await scanDirectoryHandle(sub.handle, sub.subPrefix, out);
+    await scanDirectoryHandle(sub.handle, sub.subPrefix, out, onProgress, state);
   }
 }
 
-export async function pickFolderNative(): Promise<LoadedFolderResult> {
+export async function pickFolderNative(
+  onProgress?: (foundCount: number) => void
+): Promise<LoadedFolderResult> {
   const picker = (window as unknown as {
     showDirectoryPicker: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
   }).showDirectoryPicker;
@@ -119,9 +135,11 @@ export async function pickFolderNative(): Promise<LoadedFolderResult> {
     canWrite = false;
   }
 
+  onProgress?.(0);
   const entries: MidiFileEntry[] = [];
-  await scanDirectoryHandle(dirHandle, '', entries);
-  entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'de', { sensitivity: 'base' }));
+  await scanDirectoryHandle(dirHandle, '', entries, onProgress, { lastReported: 0 });
+  const useFast = entries.length > 1000;
+  entries.sort((a, b) => compareRelativePaths(a, b, useFast));
 
   return {
     folderName: dirHandle.name,
@@ -182,7 +200,8 @@ export function loadFromFileList(fileList: FileList | File[]): LoadedFolderResul
     };
   });
 
-  entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'de', { sensitivity: 'base' }));
+  const useFast = entries.length > 1000;
+  entries.sort((a, b) => compareRelativePaths(a, b, useFast));
 
   return {
     folderName,

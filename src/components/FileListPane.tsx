@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -55,6 +55,9 @@ const MidiFileIcon: React.FC<{ dimmed?: boolean }> = ({ dimmed }) => (
   </svg>
 );
 
+const ROW_HEIGHT = 32; // h-8
+const OVERSCAN_ROWS = 12;
+
 export const FileListPane: React.FC<FileListPaneProps> = ({
   entries,
   selectedId,
@@ -66,15 +69,67 @@ export const FileListPane: React.FC<FileListPaneProps> = ({
   onQuickTriage,
   onRequestRename,
 }) => {
-  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const entriesRef = useRef<MidiFileEntry[]>(entries);
+  entriesRef.current = entries;
+
+  const [scrollTop, setScrollTop] = useState<number>(0);
+  const [viewportHeight, setViewportHeight] = useState<number>(640);
 
   useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      setViewportHeight(el.clientHeight || 640);
+    };
+    updateHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, [entries.length === 0]);
+
+  // Clamp scrollTop when filter reduces total list height
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, entries.length * ROW_HEIGHT - el.clientHeight + 8);
+    if (el.scrollTop > maxScroll) {
+      el.scrollTop = 0;
+      setScrollTop(0);
+    }
+  }, [entries.length]);
+
+  // Keep selected row scrolled into view via O(1) index geometry
+  useEffect(() => {
     if (!selectedId) return;
-    const el = rowRefs.current.get(selectedId);
-    if (el) {
-      el.scrollIntoView({ block: 'nearest' });
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const idx = entriesRef.current.findIndex((e) => e.id === selectedId);
+    if (idx < 0) return;
+    const rowTop = idx * ROW_HEIGHT + 4;
+    const rowBottom = rowTop + ROW_HEIGHT;
+    const viewTop = el.scrollTop;
+    const viewBottom = viewTop + el.clientHeight;
+    if (rowTop < viewTop) {
+      el.scrollTop = rowTop;
+      setScrollTop(rowTop);
+    } else if (rowBottom > viewBottom) {
+      const nextTop = Math.max(0, rowBottom - el.clientHeight);
+      el.scrollTop = nextTop;
+      setScrollTop(nextTop);
     }
   }, [selectedId]);
+
+  const totalCount = entries.length;
+  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
+  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN_ROWS * 2;
+  const endIndex = Math.min(totalCount, startIndex + visibleCount);
+  const visibleSlice = entries.slice(startIndex, endIndex);
+  const topSpacerPx = startIndex * ROW_HEIGHT;
+  const bottomSpacerPx = Math.max(0, (totalCount - endIndex) * ROW_HEIGHT);
 
   const toggleNameSort = () => {
     onChangeSort(sortMode === 'name' ? 'name_desc' : 'name');
@@ -145,8 +200,13 @@ export const FileListPane: React.FC<FileListPaneProps> = ({
           Keine passenden MIDI-Dateien für den aktuellen Filter gefunden.
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto overflow-x-hidden select-none py-1">
-          {entries.map((item) => {
+        <div
+          ref={scrollContainerRef}
+          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          className="flex-1 overflow-y-auto overflow-x-hidden select-none py-1"
+        >
+          {topSpacerPx > 0 && <div style={{ height: `${topSpacerPx}px` }} aria-hidden="true" />}
+          {visibleSlice.map((item) => {
             const isSelected = item.id === selectedId;
             const parsed = item.parsed;
             const isDiscard = item.triage === 'discard';
@@ -156,10 +216,6 @@ export const FileListPane: React.FC<FileListPaneProps> = ({
             return (
               <div
                 key={item.id}
-                ref={(node) => {
-                  if (node) rowRefs.current.set(item.id, node);
-                  else rowRefs.current.delete(item.id);
-                }}
                 role="option"
                 aria-selected={isSelected}
                 onClick={() => onSelect(item.id)}
@@ -407,6 +463,9 @@ export const FileListPane: React.FC<FileListPaneProps> = ({
               </div>
             );
           })}
+          {bottomSpacerPx > 0 && (
+            <div style={{ height: `${bottomSpacerPx}px` }} aria-hidden="true" />
+          )}
         </div>
       )}
     </div>
