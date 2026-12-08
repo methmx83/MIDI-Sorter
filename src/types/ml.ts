@@ -193,6 +193,8 @@ export interface DatasetSnapshotManifest {
     require_txt: boolean;
     dedupe_mode?: 'transposition' | 'exact' | 'none' | string;
     min_notes?: number;
+    min_bars?: number;
+    merge_kits?: boolean;
   };
   stats: {
     source_files_scanned?: number;
@@ -205,19 +207,28 @@ export interface DatasetSnapshotManifest {
     total_notes: number;
     total_bars: number;
     avg_tokens_per_song: number;
+    avg_tokens_per_bar?: number;
     disk_size_bytes: number;
     build_time_sec?: number;
+    merged_kits_count?: number;
+    kit_stems_merged?: number;
+    kit_masters_kept?: number;
+    kit_slices_skipped?: number;
     skipped_exact_dupes?: number;
     skipped_transp_dupes?: number;
     skipped_short?: number;
     skipped_errors?: number;
     genre_counts?: Record<string, number>;
+    type_counts?: Record<string, number>;
+    tier_counts?: Record<string, number>;
   };
   songs: Array<{
     composition_id: string;
     title: string;
     relative_midi_path: string;
     genre: string;
+    type_token?: string;
+    tier_token?: string;
     split: 'train' | 'val';
     token_count: number;
     bar_count: number;
@@ -237,6 +248,7 @@ export interface AsyncDatasetBuildStatus {
   processed: number;
   total_files: number;
   kept_songs: number;
+  merged_kits_count?: number;
   skipped_exact_dupes: number;
   skipped_transp_dupes: number;
   skipped_short: number;
@@ -280,6 +292,7 @@ export interface TrainingMetricPoint {
   val_loss: number | null;
   lr: number;
   tokens_per_sec: number;
+  epochs_seen?: number;
   timestamp: string;
 }
 
@@ -295,13 +308,16 @@ export interface TrainingRunConfig {
   run_name: string;
   snapshot_name: string;
   snapshot_dir: string;
-  preset: 'mini' | 'small' | 'medium' | string;
+  preset: 'mini' | 'small' | 'medium' | 'large' | 'xl' | string;
   n_layer: number;
   n_head: number;
   d_model: number;
   dropout: number;
   context_len: number;
   batch_size: number;
+  grad_accum_steps?: number;
+  pack_sequences?: boolean;
+  curated_boost?: number;
   max_steps: number;
   learning_rate: number;
   transpose_range: number;
@@ -323,6 +339,9 @@ export interface TrainingRunStatus {
   best_val_loss: number | null;
   lr: number;
   tokens_per_sec: number;
+  real_tokens_seen?: number;
+  epochs_seen?: number;
+  fill_ratio_pct?: number;
   elapsed_sec: number;
   eta_sec: number | null;
   param_count: number;
@@ -365,6 +384,8 @@ export interface TrainingRunsListResponse {
 // MIDI Generation & Evaluation Types (Schritt 3)
 // ---------------------------------------------------------------------------
 
+export type GeneratorPlayMode = 'poly' | 'melodic' | 'chords' | 'mono';
+
 export interface GenerationOptionItem {
   token: string;
   label: string;
@@ -380,6 +401,8 @@ export interface GeneratedMidiItem {
   checkpoint_step?: number;
   checkpoint_val_loss?: number | null;
   prompt: {
+    type?: string | null;
+    tier?: string | null;
     genre?: string;
     moods?: string[];
     key?: string;
@@ -388,12 +411,14 @@ export interface GeneratedMidiItem {
     section?: string | null;
     voice_focus?: string | null;
     allowed_voices?: string[];
-    play_mode?: 'poly' | 'mono' | string;
+    auto_selected_voices?: string[];
+    play_mode?: GeneratorPlayMode | string;
     min_pitch?: number;
     max_pitch?: number;
     scale_lock?: boolean;
     seed_song?: string | null;
     seed_bars?: number;
+    skipped_untrained_tokens?: string[];
   };
   sampling: {
     target_bars?: number;
@@ -416,9 +441,22 @@ export interface GeneratedMidiItem {
   header_tokens?: string[];
 }
 
+export interface UploadedSeedMidiInfo {
+  filename: string;
+  path: string;
+  total_bars: number;
+  total_notes: number;
+  key_token: string;
+  key_label: string;
+  tempo_bpm: number | null;
+  voices: string[];
+}
+
 export interface GenerateOptionsResponse {
   evaluation_dir: string;
   options: {
+    types?: GenerationOptionItem[];
+    tiers?: GenerationOptionItem[];
     genres: GenerationOptionItem[];
     moods: GenerationOptionItem[];
     keys: GenerationOptionItem[];
@@ -428,6 +466,7 @@ export interface GenerateOptionsResponse {
     voices: GenerationOptionItem[];
   };
   runs: TrainingRunSummary[];
+  trained_tokens_by_run?: Record<string, string[]>;
   generated: GeneratedMidiItem[];
   seed_songs: Array<{ label: string; path: string }>;
 }

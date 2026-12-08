@@ -23,6 +23,7 @@ from .tokenizer import (
     ID_TO_TOKEN,
     STEPS_PER_BEAT,
     TOKEN_TO_ID,
+    TOKENIZER_VERSION,
     VOCAB_SIZE,
     VOICE_LABELS_DE,
     get_token_category,
@@ -221,12 +222,17 @@ def build_tokenized_snapshot(
     train_index: list[dict[str, Any]] = []
     val_index: list[dict[str, Any]] = []
     song_reports: list[dict[str, Any]] = []
+    observed_header_tokens: set[str] = set()
 
     for song in selected:
         midi_path = Path(song["abs_midi_path"])
         txt_path = Path(song["abs_txt_path"]) if song["abs_txt_path"] else None
         meta = load_sidecar_yaml(txt_path)
-        tok_song = tokenize_midi_file(midi_path, meta)
+        tok_song = tokenize_midi_file(midi_path, meta, relative_path_hint=song["relative_midi_path"])
+        observed_header_tokens.update(tok_song.header_tokens)
+        for t in tok_song.body_tokens:
+            if t.startswith("SECTION_"):
+                observed_header_tokens.add(t)
 
         split = "val" if song["id"] in val_id_set else "train"
         target_arr = val_tokens_all if split == "val" else train_tokens_all
@@ -243,6 +249,8 @@ def build_tokenized_snapshot(
             "title": song["title"],
             "relative_midi_path": song["relative_midi_path"],
             "genre": song["genre"],
+            "type_token": tok_song.type_token,
+            "tier_token": tok_song.tier_token,
             "rating": song["rating"],
             "origin": song["origin"],
             "key_token": song["key_token"],
@@ -262,6 +270,8 @@ def build_tokenized_snapshot(
                 "title": song["title"],
                 "relative_midi_path": song["relative_midi_path"],
                 "genre": song["genre"],
+                "type_token": tok_song.type_token,
+                "tier_token": tok_song.tier_token,
                 "split": split,
                 "token_count": len(tok_song.token_ids),
                 "bar_count": tok_song.total_bars,
@@ -287,11 +297,12 @@ def build_tokenized_snapshot(
     )
 
     vocab_payload = {
-        "tokenizer_version": "remi_plus_v1",
+        "tokenizer_version": TOKENIZER_VERSION,
         "vocab_size": VOCAB_SIZE,
         "steps_per_beat": STEPS_PER_BEAT,
         "duration_steps": DURATION_STEPS,
         "canonical_voices": CANONICAL_VOICES,
+        "observed_header_tokens": sorted(observed_header_tokens),
         "token_to_id": TOKEN_TO_ID,
         "id_to_token": {str(k): v for k, v in ID_TO_TOKEN.items()},
     }
@@ -306,7 +317,7 @@ def build_tokenized_snapshot(
     manifest = {
         "name": clean_name,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "tokenizer_version": "remi_plus_v1",
+        "tokenizer_version": TOKENIZER_VERSION,
         "vocab_size": VOCAB_SIZE,
         "raw_dir": str(raw_dir),
         "output_dir": str(out_dir),

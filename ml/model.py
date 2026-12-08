@@ -1,4 +1,4 @@
-"""Kompakter, moderner Decoder-Only GPT-Transformer für REMI+ MIDI-Tokens.
+"""Kompakter, moderner Decoder-Only GPT-Transformer für REMI+ v1/v2 MIDI-Tokens.
 
 Bewusst sauber, übersichtlich und gut kommentiert in purem PyTorch geschrieben,
 damit man die Architektur jederzeit lesen und verstehen kann:
@@ -7,6 +7,7 @@ damit man die Architektur jederzeit lesen und verstehen kann:
   - PyTorch SDPA (nutzt auf der RTX 5090 automatisch FlashAttention / cuDNN)
   - SwiGLU Feed-Forward-Blöcke
   - Weight Tying zwischen Token-Embedding und Output-Head
+  - Optionales Gradient Checkpointing für Large (~114M) & XL (~254M) bei 4096 Kontext
 """
 
 from __future__ import annotations
@@ -18,11 +19,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 
 @dataclass
 class ModelConfig:
-    vocab_size: int = 522
+    vocab_size: int = 546
     context_len: int = 1024
     n_layer: int = 6
     n_head: int = 4
@@ -36,7 +38,7 @@ class ModelConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ModelConfig":
         return cls(
-            vocab_size=int(data.get("vocab_size", 522)),
+            vocab_size=int(data.get("vocab_size", 546)),
             context_len=int(data.get("context_len", 1024)),
             n_layer=int(data.get("n_layer", 6)),
             n_head=int(data.get("n_head", 4)),
@@ -49,7 +51,7 @@ class ModelConfig:
 MODEL_PRESETS: dict[str, dict[str, Any]] = {
     "mini": {
         "label": "Mini (~5M Parameter)",
-        "description": "Blitzschnell zum Lernen & für kleine Datensätze (ca. 30–200 Songs).",
+        "description": "Blitzschnell zum Testen & für kleine Datensätze (ca. 30–200 Songs).",
         "n_layer": 6,
         "n_head": 4,
         "d_model": 256,
@@ -64,12 +66,28 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "dropout": 0.12,
     },
     "medium": {
-        "label": "Medium (~38M Parameter)",
-        "description": "Starkes Basis-Modell für große Sammlungen (10.000–100.000+ MIDIs).",
+        "label": "Medium (~39M Parameter)",
+        "description": "Schnelles Basis-Modell für 5.000–30.000 MIDIs (gut für erste volle Epochen).",
         "n_layer": 12,
         "n_head": 8,
         "d_model": 512,
         "dropout": 0.10,
+    },
+    "large": {
+        "label": "Large (~114M Parameter)",
+        "description": "Empfohlen für SymphonyNet + Library (60k+ MIDIs) auf RTX 5090 — starke Langzeit-Struktur!",
+        "n_layer": 16,
+        "n_head": 12,
+        "d_model": 768,
+        "dropout": 0.08,
+    },
+    "xl": {
+        "label": "XL (~254M Parameter)",
+        "description": "Maximale Orchester-Kapazität für mehrtägige Runs auf RTX 5090 (mit Auto-Checkpointing).",
+        "n_layer": 20,
+        "n_head": 16,
+        "d_model": 1024,
+        "dropout": 0.05,
     },
 }
 
@@ -210,6 +228,7 @@ class MidiTransformer(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
+        self.gradient_checkpointing: bool = False
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model, padding_idx=cfg.pad_token_id)
         self.emb_drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
@@ -229,6 +248,9 @@ class MidiTransformer(nn.Module):
         for block in self.blocks:
             nn.init.normal_(block.attn.proj.weight, mean=0.0, std=0.02 * scale)
             nn.init.normal_(block.mlp.w_down.weight, mean=0.0, std=0.02 * scale)
+
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        self.gradient_checkpointing = bool(enabled)
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -260,6 +282,16 @@ class MidiTransformer(nn.Module):
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
+    @staticmethod
+    def _run_block_only_x(
+        block: TransformerBlock,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        out, _ = block(x, cos, sin)
+        return out
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -268,8 +300,19 @@ class MidiTransformer(nn.Module):
         bsz, seq_len = input_ids.shape
         x = self.emb_drop(self.tok_emb(input_ids))
         cos, sin = self._get_rope(seq_len, input_ids.device)
-        for block in self.blocks:
-            x, _ = block(x, cos, sin)
+        if self.gradient_checkpointing and self.training:
+            for block in self.blocks:
+                x = torch_checkpoint(
+                    self._run_block_only_x,
+                    block,
+                    x,
+                    cos,
+                    sin,
+                    use_reentrant=False,
+                )
+        else:
+            for block in self.blocks:
+                x, _ = block(x, cos, sin)
         x = self.norm_out(x)
         logits = self.lm_head(x)
 

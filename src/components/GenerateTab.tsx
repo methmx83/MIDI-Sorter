@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -17,12 +17,19 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Upload,
   Volume2,
   VolumeX,
   Wand2,
+  X,
 } from 'lucide-react';
 import type { MidiFileEntry } from '../types/midi';
-import type { GenerateOptionsResponse, GeneratedMidiItem } from '../types/ml';
+import type {
+  GenerateOptionsResponse,
+  GeneratedMidiItem,
+  GeneratorPlayMode,
+  UploadedSeedMidiInfo,
+} from '../types/ml';
 import { downloadMidiBuffer } from '../utils/fileSystem';
 import { parseMidiBuffer } from '../utils/midiParser';
 import type { MidiChannelRouting, MidiPlaybackState } from '../utils/midiPlayer';
@@ -31,6 +38,7 @@ import {
   fetchGenerateOptions,
   fetchGeneratedMidiBuffer,
   generateMidiFromModel,
+  uploadSeedMidi,
 } from '../utils/mlApi';
 import { MidiPianoRoll } from './MidiPianoRoll';
 
@@ -46,6 +54,147 @@ const PITCH_RANGE_OPTIONS = [
   { pitch: 84, label: 'C6 (sehr hoch)' },
   { pitch: 96, label: 'C7 (Piccolo)' },
 ];
+
+interface QuickPreset {
+  id: string;
+  label: string;
+  sub: string;
+  arrangementMode: 'single' | 'custom' | 'full';
+  voiceFocus?: string;
+  customVoices?: string[];
+  playMode: GeneratorPlayMode;
+  typeToken: string;
+  tierToken: string;
+  genreToken: string;
+  moodTokens: string[];
+  tempoBpm: number;
+  targetBars: number;
+  minPitch?: number;
+  maxPitch?: number;
+}
+
+const QUICK_PRESETS: QuickPreset[] = [
+  {
+    id: 'trap_melody',
+    label: 'Trap Melodie + Akkorde',
+    sub: 'Bewegtes Piano-Muster',
+    arrangementMode: 'single',
+    voiceFocus: 'VOICE_KEYS_PIANO',
+    playMode: 'melodic',
+    typeToken: 'TYPE_MELODY_LOOP',
+    tierToken: 'TIER_LIBRARY',
+    genreToken: 'GENRE_TRAP',
+    moodTokens: [],
+    tempoBpm: 130,
+    targetBars: 8,
+    minPitch: 36,
+    maxPitch: 84,
+  },
+  {
+    id: 'trap_kit',
+    label: 'Dark Trap Kit',
+    sub: 'Auto-Mehrspur-Kit',
+    arrangementMode: 'full',
+    playMode: 'poly',
+    typeToken: 'TYPE_KIT_ARRANGEMENT',
+    tierToken: 'TIER_CURATED',
+    genreToken: 'GENRE_TRAP',
+    moodTokens: ['MOOD_DARK'],
+    tempoBpm: 135,
+    targetBars: 12,
+    minPitch: 24,
+    maxPitch: 84,
+  },
+  {
+    id: 'cinematic_kit',
+    label: 'Cinematic Kit',
+    sub: 'Auto-Mehrspur-Kit',
+    arrangementMode: 'full',
+    playMode: 'poly',
+    typeToken: 'TYPE_KIT_ARRANGEMENT',
+    tierToken: 'TIER_CURATED',
+    genreToken: 'GENRE_CINEMATIC',
+    moodTokens: ['MOOD_DARK', 'MOOD_EPIC'],
+    tempoBpm: 100,
+    targetBars: 12,
+    minPitch: 24,
+    maxPitch: 84,
+  },
+  {
+    id: 'orchestral_combo',
+    label: 'Orchester-Skizze',
+    sub: 'Strings + Brass + Bass',
+    arrangementMode: 'custom',
+    customVoices: ['VOICE_STRINGS_SHORT', 'VOICE_STRINGS_LONG', 'VOICE_BRASS_LONG', 'VOICE_BASS'],
+    playMode: 'poly',
+    typeToken: 'TYPE_SYMPHONY',
+    tierToken: 'TIER_LIBRARY',
+    genreToken: 'GENRE_ORCHESTRAL',
+    moodTokens: ['MOOD_DRAMATIC'],
+    tempoBpm: 95,
+    targetBars: 12,
+    minPitch: 24,
+    maxPitch: 84,
+  },
+  {
+    id: 'solo_lead',
+    label: 'Solo-Melodie',
+    sub: 'Singende Lead-Linie',
+    arrangementMode: 'single',
+    voiceFocus: 'VOICE_STRINGS_LONG',
+    playMode: 'mono',
+    typeToken: 'TYPE_MELODY_LOOP',
+    tierToken: 'TIER_LIBRARY',
+    genreToken: 'GENRE_HIP_HOP',
+    moodTokens: [],
+    tempoBpm: 95,
+    targetBars: 8,
+    minPitch: 52,
+    maxPitch: 84,
+  },
+  {
+    id: 'chords_only',
+    label: 'Nur Akkorde',
+    sub: 'Ruhige Akkordfolge',
+    arrangementMode: 'single',
+    voiceFocus: 'VOICE_KEYS_PIANO',
+    playMode: 'chords',
+    typeToken: 'TYPE_MELODY_LOOP',
+    tierToken: 'TIER_LIBRARY',
+    genreToken: 'GENRE_TRAP',
+    moodTokens: ['MOOD_DARK'],
+    tempoBpm: 130,
+    targetBars: 8,
+    minPitch: 36,
+    maxPitch: 84,
+  },
+];
+
+const CUSTOM_VOICE_SHORTCUTS: Array<{ label: string; voices: string[] }> = [
+  {
+    label: 'Trap-Kit',
+    voices: ['VOICE_KEYS_PIANO', 'VOICE_SYNTH', 'VOICE_BASS', 'VOICE_DRUMS_PERC'],
+  },
+  {
+    label: 'Cinematic-Kit',
+    voices: ['VOICE_STRINGS_LONG', 'VOICE_BRASS_LONG', 'VOICE_KEYS_PIANO', 'VOICE_BASS'],
+  },
+  {
+    label: 'Piano + Strings',
+    voices: ['VOICE_KEYS_PIANO', 'VOICE_STRINGS_LONG'],
+  },
+  {
+    label: 'Orchester-Kern',
+    voices: ['VOICE_STRINGS_SHORT', 'VOICE_STRINGS_LONG', 'VOICE_BRASS_LONG', 'VOICE_BASS'],
+  },
+];
+
+const PLAY_MODE_LABELS: Record<string, string> = {
+  melodic: 'Akkorde + Melodie',
+  chords: 'Akkorde / Pads',
+  mono: 'Solo (Mono)',
+  poly: 'Frei',
+};
 
 interface GenerateTabProps {
   previewEntry: MidiFileEntry | null;
@@ -82,6 +231,17 @@ function nearestTempoToken(bpm: number): string {
   return `TEMPO_${rounded}`;
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return window.btoa(binary);
+}
+
 export const GenerateTab: React.FC<GenerateTabProps> = ({
   previewEntry,
   onChangePreviewEntry,
@@ -114,32 +274,41 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
   // 1. Modell & Besetzung
   const [checkpointPath, setCheckpointPath] = useState<string>('');
-  const [arrangementMode, setArrangementMode] = useState<'single' | 'custom' | 'full'>('single');
+  const [arrangementMode, setArrangementMode] = useState<'single' | 'custom' | 'full'>('full');
   const [voiceFocus, setVoiceFocus] = useState<string>('VOICE_STRINGS_LONG');
   const [customVoices, setCustomVoices] = useState<string[]>([
     'VOICE_STRINGS_LONG',
     'VOICE_STRINGS_SHORT',
     'VOICE_KEYS_PIANO',
   ]);
-  const [playMode, setPlayMode] = useState<'poly' | 'mono'>('poly');
+  const [playMode, setPlayMode] = useState<GeneratorPlayMode>('poly');
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
 
-  // 2. Trigger-Prompt Tokens
-  const [genreToken, setGenreToken] = useState<string>('GENRE_ORCHESTRAL');
-  const [moodTokens, setMoodTokens] = useState<string[]>(['MOOD_DARK', 'MOOD_EPIC']);
+  // 2. Trigger-Prompt Tokens (ohne untrainierte Geister-Tokens als Default!)
+  const [typeToken, setTypeToken] = useState<string>('TYPE_KIT_ARRANGEMENT');
+  const [tierToken, setTierToken] = useState<string>('TIER_CURATED');
+  const [genreToken, setGenreToken] = useState<string>('GENRE_CINEMATIC');
+  const [moodTokens, setMoodTokens] = useState<string[]>([]);
   const [keyToken, setKeyToken] = useState<string>('KEY_D_MIN');
   const [tempoBpm, setTempoBpm] = useState<number>(100);
   const [timeSigToken, setTimeSigToken] = useState<string>('TIMESIG_4_4');
-  const [sectionToken, setSectionToken] = useState<string>('SECTION_INTRO');
+  const [sectionToken, setSectionToken] = useState<string>('');
 
   // 3. Musikalische Leitplanken
-  const [scaleLock, setScaleLock] = useState<boolean>(true);
+  const [scaleLock, setScaleLock] = useState<boolean>(false);
   const [minPitch, setMinPitch] = useState<number>(36); // C2
   const [maxPitch, setMaxPitch] = useState<number>(84); // C6
 
-  // 4. Optionaler Start-Seed aus eigenem Song
+  // 4. Optionaler Start-Seed aus hochgeladener MIDI-Datei
   const [seedPanelOpen, setSeedPanelOpen] = useState<boolean>(false);
-  const [seedMidiPath, setSeedMidiPath] = useState<string>('');
+  const [uploadedSeed, setUploadedSeed] = useState<UploadedSeedMidiInfo | null>(null);
+  const [uploadingSeed, setUploadingSeed] = useState<boolean>(false);
+  const [seedUploadError, setSeedUploadError] = useState<string | null>(null);
+  const [seedDragOver, setSeedDragOver] = useState<boolean>(false);
   const [seedBars, setSeedBars] = useState<number>(4);
+  const seedFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasActiveSeed = Boolean(uploadedSeed);
 
   // 5. Sampling-Parameter
   const [targetBars, setTargetBars] = useState<number>(12);
@@ -245,7 +414,62 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     void refreshOptions(true);
   }, [refreshOptions]);
 
+  const activeTrainedTokens = useMemo<Set<string> | null>(() => {
+    if (!data?.trained_tokens_by_run || !checkpointPath) return null;
+    const match = checkpoints.find((ck) => ck.path === checkpointPath);
+    if (!match) return null;
+    const list = data.trained_tokens_by_run[match.runName];
+    return Array.isArray(list) && list.length > 0 ? new Set(list) : null;
+  }, [data, checkpointPath, checkpoints]);
+
+  const isTokenTrained = useCallback(
+    (tok: string): boolean => {
+      if (!activeTrainedTokens || !tok) return true;
+      return activeTrainedTokens.has(tok);
+    },
+    [activeTrainedTokens]
+  );
+
+  // Beim Checkpoint-Wechsel automatisch untrainierte Moods entfernen
+  useEffect(() => {
+    if (!activeTrainedTokens) return;
+    setMoodTokens((prev) => {
+      const next = prev.filter((m) => activeTrainedTokens.has(m));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [activeTrainedTokens]);
+
+  const applyQuickPreset = (preset: QuickPreset) => {
+    setActivePresetId(preset.id);
+    setArrangementMode(preset.arrangementMode);
+    if (preset.voiceFocus) setVoiceFocus(preset.voiceFocus);
+    if (preset.customVoices) setCustomVoices(preset.customVoices);
+    setPlayMode(preset.playMode);
+    setTypeToken(preset.typeToken);
+    setTierToken(preset.tierToken);
+    setGenreToken(preset.genreToken);
+    setMoodTokens(
+      activeTrainedTokens
+        ? preset.moodTokens.filter((m) => activeTrainedTokens.has(m))
+        : preset.moodTokens
+    );
+    setTempoBpm(preset.tempoBpm);
+    setTargetBars(preset.targetBars);
+    if (preset.minPitch !== undefined) setMinPitch(preset.minPitch);
+    if (preset.maxPitch !== undefined) setMaxPitch(preset.maxPitch);
+  };
+
+  const handleArrangementModeChange = (mode: 'single' | 'custom' | 'full') => {
+    setActivePresetId(null);
+    setArrangementMode(mode);
+    if (mode !== 'single' && playMode === 'mono') {
+      setPlayMode('melodic');
+    }
+  };
+
   const toggleMood = (tok: string) => {
+    if (!isTokenTrained(tok)) return;
+    setActivePresetId(null);
     setMoodTokens((prev) => {
       if (prev.includes(tok)) return prev.filter((m) => m !== tok);
       if (prev.length >= 3) return [...prev.slice(1), tok];
@@ -264,11 +488,24 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
   // Live-Vorschau der exakten Start-Tokens, die das Modell gleich liest!
   const livePromptTokens = useMemo(() => {
-    if (seedPanelOpen && seedMidiPath) {
-      const songName = seedMidiPath.split(/[\\/]/).pop() ?? seedMidiPath;
-      return [`[SEED: ${songName} · erste ${seedBars} Takte]`];
+    if (uploadedSeed) {
+      return [
+        `[SEED: ${uploadedSeed.filename} · erste ${seedBars} Takte · ${uploadedSeed.key_label}${
+          uploadedSeed.tempo_bpm ? ` · ${uploadedSeed.tempo_bpm} BPM` : ''
+        }]`,
+      ];
     }
-    const toks: string[] = ['BOS', genreToken, ...moodTokens, keyToken, nearestTempoToken(tempoBpm), timeSigToken];
+    const toks: string[] = ['BOS'];
+    if (typeToken) toks.push(typeToken);
+    if (tierToken) toks.push(tierToken);
+    toks.push(genreToken, ...moodTokens, keyToken, nearestTempoToken(tempoBpm), timeSigToken);
+    if (arrangementMode === 'single') {
+      toks.push(voiceFocus.replace('VOICE_', 'HAS_'));
+    } else if (arrangementMode === 'custom') {
+      for (const v of customVoices) toks.push(v.replace('VOICE_', 'HAS_'));
+    } else {
+      toks.push('[AUTO-BESETZUNG: HAS_*]');
+    }
     if (sectionToken) toks.push(sectionToken);
     toks.push('BAR');
     if (arrangementMode === 'single') {
@@ -276,9 +513,10 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     }
     return toks;
   }, [
-    seedPanelOpen,
-    seedMidiPath,
+    uploadedSeed,
     seedBars,
+    typeToken,
+    tierToken,
     genreToken,
     moodTokens,
     keyToken,
@@ -287,7 +525,50 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     sectionToken,
     arrangementMode,
     voiceFocus,
+    customVoices,
   ]);
+
+  const uploadSeedBuffer = useCallback(async (filename: string, buffer: ArrayBuffer) => {
+    setUploadingSeed(true);
+    setSeedUploadError(null);
+    try {
+      const b64 = arrayBufferToBase64(buffer);
+      const info = await uploadSeedMidi(filename, b64);
+      setUploadedSeed(info);
+      setSeedPanelOpen(true);
+      const maxAllowed = Math.min(16, Math.max(1, info.total_bars));
+      setSeedBars(Math.min(4, maxAllowed));
+    } catch (err) {
+      setSeedUploadError(
+        err instanceof Error ? err.message : 'Seed-MIDI konnte nicht hochgeladen werden.'
+      );
+    } finally {
+      setUploadingSeed(false);
+    }
+  }, []);
+
+  const handleSeedFileSelected = async (file: File | null | undefined) => {
+    if (!file) return;
+    if (!/\.(mid|midi)$/i.test(file.name)) {
+      setSeedUploadError('Bitte eine gültige MIDI-Datei (.mid oder .midi) auswählen.');
+      return;
+    }
+    const buf = await file.arrayBuffer();
+    await uploadSeedBuffer(file.name, buf);
+  };
+
+  const handleUsePreviewAsSeed = async () => {
+    if (!previewEntry?.originalBuffer) return;
+    await uploadSeedBuffer(previewEntry.name, previewEntry.originalBuffer);
+  };
+
+  const handleClearSeed = () => {
+    setUploadedSeed(null);
+    setSeedUploadError(null);
+    if (seedFileInputRef.current) {
+      seedFileInputRef.current.value = '';
+    }
+  };
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -308,6 +589,8 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
       const item = await generateMidiFromModel({
         checkpoint_path: checkpointPath,
+        type_token: typeToken || null,
+        tier_token: tierToken || null,
         genre_token: genreToken,
         mood_tokens: moodTokens,
         key_token: keyToken,
@@ -315,7 +598,12 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
         time_signature_token: timeSigToken,
         section_token: sectionToken || null,
         allowed_voices: effectiveAllowedVoices,
-        play_mode: arrangementMode === 'single' ? playMode : 'poly',
+        play_mode:
+          arrangementMode === 'single' && voiceFocus === 'VOICE_DRUMS_PERC'
+            ? 'poly'
+            : arrangementMode !== 'single' && playMode === 'mono'
+            ? 'melodic'
+            : playMode,
         min_pitch: minPitch,
         max_pitch: maxPitch,
         scale_lock: scaleLock,
@@ -325,7 +613,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
         top_k: topK,
         repetition_penalty: repetitionPenalty,
         seed: parsedSeed !== null && Number.isFinite(parsedSeed) ? Math.round(parsedSeed) : null,
-        seed_midi_path: seedPanelOpen && seedMidiPath ? seedMidiPath : null,
+        seed_midi_path: uploadedSeed ? uploadedSeed.path : null,
         seed_bars: seedBars,
       });
       await loadMidiIntoPianoRoll(item);
@@ -471,21 +759,51 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             )}
           </div>
 
-          {/* 2. Besetzung & Spielweise */}
+          {/* Schnell-Vorlagen (1-Klick-Ideen) */}
+          {!hasActiveSeed && (
+            <div className="p-2.5 rounded-lg bg-[#14181f] border border-[#272f3b] space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#d4dce7] flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#5eb1e6]" />
+                  Schnell-Vorlagen (1 Klick)
+                </span>
+                <span className="text-[10px] text-[#7a8799]">Danach frei anpassbar</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {QUICK_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => applyQuickPreset(preset)}
+                    className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                      activePresetId === preset.id
+                        ? 'bg-[#1f3448] border-[#5eb1e6]/80 text-white'
+                        : 'bg-[#10141a] border-[#28303c] text-[#cfd7e3] hover:border-[#4b6078] hover:text-white'
+                    }`}
+                  >
+                    <div className="font-semibold text-[10.5px] leading-tight">{preset.label}</div>
+                    <div className="text-[9.5px] text-[#7e8a9a] truncate mt-0.5">{preset.sub}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 2. Besetzung & Spielstil */}
           <div className="p-3 rounded-lg bg-[#14181f] border border-[#272f3b] space-y-2.5">
-            <span className="font-medium text-[#d4dce7] block">2. Besetzung &amp; Spielweise</span>
+            <span className="font-medium text-[#d4dce7] block">2. Besetzung &amp; Spielstil</span>
             <div className="grid grid-cols-3 gap-1.5">
               {(
                 [
-                  { id: 'single', label: '1 Instrument', sub: 'Solo / Template' },
+                  { id: 'single', label: '1 Instrument', sub: 'Solo / Loop' },
                   { id: 'custom', label: 'Kombi', sub: 'Eigene Stimmen' },
-                  { id: 'full', label: 'Alle 13', sub: 'Voll-Arrangement' },
+                  { id: 'full', label: 'Auto-Kit / Alle', sub: 'Modell wählt' },
                 ] as const
               ).map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setArrangementMode(opt.id)}
+                  onClick={() => handleArrangementModeChange(opt.id)}
                   className={`p-2 rounded border text-left transition-colors ${
                     arrangementMode === opt.id
                       ? 'bg-[#213345] border-[#5eb1e6]/80 text-white'
@@ -499,53 +817,42 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             </div>
 
             {arrangementMode === 'single' && (
-              <div className="space-y-2">
-                <select
-                  value={voiceFocus}
-                  onChange={(e) => setVoiceFocus(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] focus:outline-none focus:border-[#4ea1d3]"
-                >
-                  {(data?.options.voices ?? []).map((v) => (
-                    <option key={v.token} value={v.token}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
-
-                {voiceFocus !== 'VOICE_DRUMS_PERC' && (
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPlayMode('poly')}
-                      className={`px-2 py-1.5 rounded border text-[11px] font-medium transition-colors ${
-                        playMode === 'poly'
-                          ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white'
-                          : 'bg-[#11151b] border-[#29313d] text-[#8f9baa] hover:text-white'
-                      }`}
-                    >
-                      Polyphon (Akkorde)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPlayMode('mono')}
-                      className={`px-2 py-1.5 rounded border text-[11px] font-medium transition-colors ${
-                        playMode === 'mono'
-                          ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white'
-                          : 'bg-[#11151b] border-[#29313d] text-[#8f9baa] hover:text-white'
-                      }`}
-                    >
-                      Monophon (Solo-Linie)
-                    </button>
-                  </div>
-                )}
-              </div>
+              <select
+                value={voiceFocus}
+                onChange={(e) => {
+                  setActivePresetId(null);
+                  setVoiceFocus(e.target.value);
+                }}
+                className="w-full px-2.5 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] focus:outline-none focus:border-[#4ea1d3]"
+              >
+                {(data?.options.voices ?? []).map((v) => (
+                  <option key={v.token} value={v.token}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
             )}
 
             {arrangementMode === 'custom' && (
               <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] text-[#7c899b] mr-0.5">Kombis:</span>
+                  {CUSTOM_VOICE_SHORTCUTS.map((sc) => (
+                    <button
+                      key={sc.label}
+                      type="button"
+                      onClick={() => {
+                        setActivePresetId(null);
+                        setCustomVoices(sc.voices);
+                      }}
+                      className="px-1.5 py-0.5 rounded text-[10px] bg-[#19222d] hover:bg-[#233142] border border-[#304055] text-[#a9c8e6]"
+                    >
+                      {sc.label}
+                    </button>
+                  ))}
+                </div>
                 <div className="text-[10.5px] text-[#8390a2]">
-                  Wähle genau die Stimmen aus, die das Modell kombinieren darf ({customVoices.length}{' '}
-                  aktiv):
+                  Aktive Stimmen ({customVoices.length}):
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {(data?.options.voices ?? []).map((v) => {
@@ -554,7 +861,10 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                       <button
                         key={v.token}
                         type="button"
-                        onClick={() => toggleCustomVoice(v.token)}
+                        onClick={() => {
+                          setActivePresetId(null);
+                          toggleCustomVoice(v.token);
+                        }}
                         className={`px-2 py-0.5 rounded text-[10.5px] border transition-colors ${
                           active
                             ? 'bg-violet-950/75 border-violet-500/75 text-violet-100'
@@ -568,6 +878,69 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                 </div>
               </div>
             )}
+
+            {arrangementMode === 'full' && (
+              <div className="px-2.5 py-1.5 rounded bg-[#10161e] border border-[#243243] text-[10.5px] text-[#9cb5cf]">
+                Das Modell wählt passend zu Typ &amp; Genre selbst 3–6 Instrumente (z. B. Piano +
+                Strings + Bass + Drums) und spielt sie sauber getrennt aus.
+              </div>
+            )}
+
+            {/* Spielstil (Muster): Akkorde + Melodie vs. Nur Akkorde vs. Solo vs. Frei */}
+            {!(arrangementMode === 'single' && voiceFocus === 'VOICE_DRUMS_PERC') && (
+              <div className="space-y-1.5 pt-1 border-t border-[#222934]">
+                <span className="text-[11px] text-[#9aa5b5] block">Spielstil / Muster</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      {
+                        id: 'melodic',
+                        label: 'Akkorde + Melodie',
+                        sub: 'Bewegt, kein Block-Sitzen',
+                        show: true,
+                      },
+                      {
+                        id: 'chords',
+                        label: 'Nur Akkorde / Pads',
+                        sub: 'Ruhige Akkordfolge',
+                        show: true,
+                      },
+                      {
+                        id: 'mono',
+                        label: 'Solo-Melodie (Mono)',
+                        sub: '1 Note gleichzeitig',
+                        show: arrangementMode === 'single',
+                      },
+                      {
+                        id: 'poly',
+                        label: 'Frei (Modell)',
+                        sub: 'Modell entscheidet frei',
+                        show: true,
+                      },
+                    ] as const
+                  )
+                    .filter((opt) => opt.show)
+                    .map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setActivePresetId(null);
+                          setPlayMode(opt.id);
+                        }}
+                        className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                          playMode === opt.id
+                            ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white'
+                            : 'bg-[#11151b] border-[#29313d] text-[#8f9baa] hover:text-white'
+                        }`}
+                      >
+                        <div className="font-semibold text-[10.5px]">{opt.label}</div>
+                        <div className="text-[9.5px] text-[#7d8a9c] truncate">{opt.sub}</div>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 3. Trigger-Prompt (echte Modell-Tokens) */}
@@ -578,9 +951,43 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1 block">
+                <span className="text-[11px] text-[#9aa5b5]">Format / Typ (v2)</span>
+                <select
+                  disabled={hasActiveSeed}
+                  value={typeToken}
+                  onChange={(e) => setTypeToken(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
+                >
+                  <option value="">Automatisch / Ohne Typ</option>
+                  {(data?.options.types ?? []).map((t) => (
+                    <option key={t.token} value={t.token}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-[#9aa5b5]">Qualitäts-Fokus (v2)</span>
+                <select
+                  disabled={hasActiveSeed}
+                  value={tierToken}
+                  onChange={(e) => setTierToken(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
+                >
+                  <option value="">Ohne Fokus-Tag</option>
+                  {(data?.options.tiers ?? []).map((t) => (
+                    <option key={t.token} value={t.token}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Genre</span>
                 <select
-                  disabled={seedPanelOpen && Boolean(seedMidiPath)}
+                  disabled={hasActiveSeed}
                   value={genreToken}
                   onChange={(e) => setGenreToken(e.target.value)}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
@@ -596,7 +1003,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Tonart</span>
                 <select
-                  disabled={seedPanelOpen && Boolean(seedMidiPath)}
+                  disabled={hasActiveSeed}
                   value={keyToken}
                   onChange={(e) => setKeyToken(e.target.value)}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
@@ -612,7 +1019,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Abschnitt (Energie)</span>
                 <select
-                  disabled={seedPanelOpen && Boolean(seedMidiPath)}
+                  disabled={hasActiveSeed}
                   value={sectionToken}
                   onChange={(e) => setSectionToken(e.target.value)}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
@@ -629,7 +1036,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Taktart</span>
                 <select
-                  disabled={seedPanelOpen && Boolean(seedMidiPath)}
+                  disabled={hasActiveSeed}
                   value={timeSigToken}
                   onChange={(e) => setTimeSigToken(e.target.value)}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
@@ -653,14 +1060,14 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                 min={60}
                 max={160}
                 step={5}
-                disabled={seedPanelOpen && Boolean(seedMidiPath)}
+                disabled={hasActiveSeed}
                 value={tempoBpm}
                 onChange={(e) => setTempoBpm(Number(e.target.value))}
                 className="w-full accent-[#5eb1e6] cursor-pointer disabled:opacity-45"
               />
             </label>
 
-            {/* All 18 Moods */}
+            {/* Moods (nur im gewählten Modell trainierte Moods aktiv) */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="text-[#9aa5b5]">Stimmung / Moods (max. 3)</span>
@@ -668,17 +1075,25 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               </div>
               <div className="flex flex-wrap gap-1">
                 {(data?.options.moods ?? []).map((m) => {
+                  const trained = isTokenTrained(m.token);
                   const active = moodTokens.includes(m.token);
                   return (
                     <button
                       key={m.token}
                       type="button"
-                      disabled={seedPanelOpen && Boolean(seedMidiPath)}
+                      disabled={hasActiveSeed || !trained}
+                      title={
+                        trained
+                          ? m.label
+                          : `„${m.label}“ wurde in diesem Modell nicht trainiert`
+                      }
                       onClick={() => toggleMood(m.token)}
-                      className={`px-2 py-0.5 rounded text-[10.5px] border transition-colors disabled:opacity-45 ${
-                        active
-                          ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white'
-                          : 'bg-[#10141a] border-[#28303c] text-[#8d99a8] hover:text-white'
+                      className={`px-2 py-0.5 rounded text-[10.5px] border transition-colors ${
+                        !trained
+                          ? 'bg-[#0e1116] border-[#1f2530] text-[#4c5563] line-through cursor-not-allowed opacity-55'
+                          : active
+                          ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white disabled:opacity-45'
+                          : 'bg-[#10141a] border-[#28303c] text-[#8d99a8] hover:text-white disabled:opacity-45'
                       }`}
                     >
                       {m.label}
@@ -686,6 +1101,11 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                   );
                 })}
               </div>
+              {genreToken === 'GENRE_TRAP' && moodTokens.length > 0 && typeToken === 'TYPE_MELODY_LOOP' && (
+                <p className="text-[10px] text-[#88a3be] pt-0.5">
+                  Tipp: Bei Trap hat das Modell <strong>ohne Moods</strong> die größte Melodie-Auswahl (~1.100 Loops). Mit Spielstil „Akkorde + Melodie“ bleiben aber auch Moods bewegt.
+                </p>
+              )}
             </div>
           </div>
 
@@ -755,56 +1175,170 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             </div>
           </div>
 
-          {/* 5. Optional: Bestehenden Song fortsetzen (Start-Seed) */}
+          {/* 5. Optional: Eigene MIDI-Datei als Start-Seed laden */}
           <div className="rounded-lg bg-[#14181f] border border-[#272f3b] overflow-hidden">
             <button
               type="button"
               onClick={() => setSeedPanelOpen((v) => !v)}
-              className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-[#1a2029] transition-colors"
+              className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[#1a2029] transition-colors"
             >
-              <span className="font-medium text-[#cfd7e3]">
-                5. Optional: Eigenen Song als Start-Seed fortsetzen
+              <span className="font-medium text-[#cfd7e3] flex items-center gap-1.5 min-w-0">
+                <Upload className="w-3.5 h-3.5 text-[#5eb1e6] shrink-0" />
+                <span className="truncate">5. Optional: Eigene MIDI als Start-Seed</span>
               </span>
-              {seedPanelOpen ? (
-                <ChevronDown className="w-3.5 h-3.5 text-[#7f8a99]" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-[#7f8a99]" />
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {uploadedSeed && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-950/70 border border-emerald-700/60 text-emerald-300">
+                    Aktiv
+                  </span>
+                )}
+                {seedPanelOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#7f8a99]" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-[#7f8a99]" />
+                )}
+              </div>
             </button>
             {seedPanelOpen && (
-              <div className="px-3 pb-3 pt-1.5 border-t border-[#232a35] space-y-2">
+              <div className="px-3 pb-3 pt-2 border-t border-[#232a35] space-y-2.5">
                 <p className="text-[10.5px] text-[#7e8a9a]">
-                  Das Modell liest die ersten Takte eines echten Songs und komponiert ab dort weiter.
+                  Lade eine beliebige <code>.mid</code>-Datei von deinem PC – das Modell liest die
+                  ersten Takte und komponiert ab dort weiter.
                 </p>
-                <select
-                  value={seedMidiPath}
-                  onChange={(e) => setSeedMidiPath(e.target.value)}
-                  className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] font-mono text-[11px] text-[#dce5f0]"
-                >
-                  <option value="">— Aus dem Nichts generieren (Prompt nutzen) —</option>
-                  {(data?.seed_songs ?? []).map((s) => (
-                    <option key={s.path} value={s.path}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-                {seedMidiPath && (
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-[#9aa5b5]">Übernommene Start-Takte</span>
-                      <span className="font-mono text-[#7cc4f0] font-semibold">
-                        {seedBars} Takte
-                      </span>
+
+                <input
+                  ref={seedFileInputRef}
+                  type="file"
+                  accept=".mid,.midi"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    void handleSeedFileSelected(f);
+                  }}
+                />
+
+                {!uploadedSeed ? (
+                  <div className="space-y-2">
+                    <div
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setSeedDragOver(true);
+                      }}
+                      onDragLeave={() => setSeedDragOver(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setSeedDragOver(false);
+                        const f = e.dataTransfer.files?.[0];
+                        void handleSeedFileSelected(f);
+                      }}
+                      onClick={() => !uploadingSeed && seedFileInputRef.current?.click()}
+                      className={`p-3 rounded-lg border border-dashed text-center cursor-pointer transition-colors ${
+                        seedDragOver
+                          ? 'bg-[#1c2f42] border-[#5eb1e6] text-white'
+                          : 'bg-[#101318] border-[#313a48] hover:border-[#5eb1e6]/70 text-[#b8c6d8]'
+                      }`}
+                    >
+                      <div className="inline-flex items-center justify-center gap-1.5 text-[11.5px] font-medium">
+                        {uploadingSeed ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#5eb1e6]" />
+                            <span>Analysiere MIDI-Datei…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="w-3.5 h-3.5 text-[#5eb1e6]" />
+                            <span>MIDI-Datei vom PC auswählen</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[#788496] mt-0.5">
+                        oder per Drag &amp; Drop hier ablegen (.mid / .midi)
+                      </div>
                     </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={8}
-                      step={1}
-                      value={seedBars}
-                      onChange={(e) => setSeedBars(Number(e.target.value))}
-                      className="w-full accent-[#5eb1e6] cursor-pointer"
-                    />
+
+                    {previewEntry?.originalBuffer && (
+                      <button
+                        type="button"
+                        disabled={uploadingSeed}
+                        onClick={() => void handleUsePreviewAsSeed()}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] font-medium bg-[#182330] hover:bg-[#203042] border border-[#344a61] text-[#b9dcf5] transition-colors disabled:opacity-50"
+                      >
+                        <Music className="w-3 h-3 text-[#5eb1e6]" />
+                        Aktuelle Piano-Roll als Seed übernehmen
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="p-2.5 rounded-lg bg-[#101720] border border-emerald-700/50 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-mono text-[11px] font-semibold text-emerald-300 truncate">
+                          {uploadedSeed.filename}
+                        </div>
+                        <div className="text-[10.5px] text-[#95a6ba] mt-0.5">
+                          {uploadedSeed.key_label}
+                          {uploadedSeed.tempo_bpm ? ` · ${uploadedSeed.tempo_bpm} BPM` : ''} ·{' '}
+                          {uploadedSeed.total_bars} Takte · {uploadedSeed.total_notes} Noten
+                        </div>
+                        {uploadedSeed.voices.length > 0 && (
+                          <div className="text-[10px] text-[#7c8ea3] truncate mt-0.5">
+                            Spuren: {uploadedSeed.voices.join(', ')}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleClearSeed}
+                        className="p-1 rounded text-[#8a97a8] hover:text-rose-300 hover:bg-[#1e2733] transition-colors shrink-0"
+                        title="Start-Seed entfernen (zurück zum Prompt)"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-[#9aa5b5]">Übernommene Start-Takte</span>
+                        <span className="font-mono text-[#7cc4f0] font-semibold">
+                          {seedBars} / {Math.min(16, Math.max(1, uploadedSeed.total_bars))} Takte
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={Math.min(16, Math.max(1, uploadedSeed.total_bars))}
+                        step={1}
+                        value={seedBars}
+                        onChange={(e) => setSeedBars(Number(e.target.value))}
+                        className="w-full accent-[#5eb1e6] cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={uploadingSeed}
+                        onClick={() => seedFileInputRef.current?.click()}
+                        className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded text-[10.5px] bg-[#18212c] hover:bg-[#212e3d] border border-[#2d3b4d] text-[#c7d6e8] transition-colors"
+                      >
+                        <Upload className="w-3 h-3" />
+                        Andere Datei wählen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleClearSeed}
+                        className="px-2 py-1 rounded text-[10.5px] bg-[#1b1f26] hover:bg-rose-950/50 border border-[#303845] text-[#aab5c4] hover:text-rose-200 transition-colors"
+                      >
+                        Entfernen
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {seedUploadError && (
+                  <div className="p-2 rounded bg-rose-950/40 border border-rose-700/50 text-[11px] text-rose-200 flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                    <span>{seedUploadError}</span>
                   </div>
                 )}
               </div>
@@ -1087,11 +1621,13 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                   Scale-Lock
                 </span>
               )}
-              {activeGenMeta.prompt.play_mode === 'mono' && (
-                <span className="px-1.5 py-0.5 rounded bg-violet-950/70 border border-violet-700/50 font-mono text-[10px] text-violet-200">
-                  Mono
-                </span>
-              )}
+              {activeGenMeta.prompt.play_mode &&
+                activeGenMeta.prompt.play_mode !== 'poly' && (
+                  <span className="px-1.5 py-0.5 rounded bg-violet-950/70 border border-violet-700/50 font-mono text-[10px] text-violet-200">
+                    {PLAY_MODE_LABELS[activeGenMeta.prompt.play_mode] ??
+                      activeGenMeta.prompt.play_mode}
+                  </span>
+                )}
               {activeGenMeta.stats.generation_time_sec !== undefined && (
                 <span className="text-[11px] font-mono text-[#8894a6] ml-1">
                   · {activeGenMeta.stats.generation_time_sec}s · Temp{' '}

@@ -1,23 +1,26 @@
-"""Multi-Track REMI+ MIDI Tokenizer für Auftakt-AI-MIDI.
+"""Multi-Track REMI+ v2 MIDI Tokenizer für Auftakt-AI-MIDI.
 
-Übersetzt mehrspurige DAW-MIDI-Dateien + ihre MIDI-Sorter `.txt`-Sidecars in eine
-kompakte, menschenlesbare Token-Sequenz für einen GPT-ähnlichen Musik-Transformer.
+Übersetzt mehrspurige DAW-MIDI-Dateien, SymphonyNet-Partituren, gemergte Construction Kits
+und MIDI-Sorter `.txt`-Sidecars in eine kompakte, selbstbeschreibende Token-Sequenz:
 
-Kernideen:
-1. Bedingungs-Kopfzeile (Conditioning Header): Genre, Moods, Tonart, Tempo, Taktart
-   stehen wie ein „Prompt“ ganz am Anfang jedes Songs / Trainingsfensters.
-2. 13 kanonische musikalische Stimmen (`VOICE_*`): Da DAW-Exporte fast alle VST-Spuren
-   als GM „Acoustic Grand Piano“ speichern, nutzen wir die `spuren_metadaten` aus der
-   `.txt`-Datei (Instrumentenfamilie + Artikulation), um bis zu 70+ Spuren sauber in
-   13 universelle Stimmen zu gruppieren (z. B. Strings Short vs. Long, Brass Short vs. Long).
-3. 12 Schritte pro Viertelnote (kleinstes gemeinsames Vielfaches aus 16teln UND Triolen!):
-   Dadurch bleiben sowohl gerade 16tel-Ostinatos als auch Triolen exakt im Raster.
-4. Getrennte `PITCH_*` und `DRUM_*` Tokens: Beim späteren Transponieren (± Halbtöne)
-   werden nur `PITCH_*` und `KEY_*` verschoben — Drums bleiben unangetastet.
+Verbesserungen in REMI+ v2:
+1. Reichhaltige Beschreibungs-Kopfzeile (Conditioning Header):
+   `BOS` -> `TYPE_*` (Format/Typ) -> `TIER_*` (Qualitätsstufe) -> `GENRE_*` ->
+   optionale `MOOD_*` (nur wenn bekannt!) -> `KEY_*` -> `TEMPO_*` -> `TIMESIG_*` ->
+   `HAS_*` (alle aktiven Instrumente im Stück).
+2. Sauberes Multi-Channel- & MIDI-Typ-0-Parsing: Noten und `program_change`-Events werden
+   strikt pro `(track, channel)` getrennt; Kanal 9 wird immer als `VOICE_DRUMS_PERC` + `DRUM_*`
+   kodiert (niemals versehentlich mittransponiert!).
+3. Kompaktere Sequenz (~20–25 % mehr Takte im selben Kontext!): `VOICE_*` wird innerhalb
+   eines Takts nur bei echtem Stimmenwechsel ausgegeben (an jeder `BAR`-Grenze sauber zurückgesetzt,
+   damit taktgenaues Slicing und `detokenize_to_midi` zu 100 % stabil bleiben).
+4. Gemeinsamer Kern `tokenize_extracted_notes(...)`, der sowohl einzelne MIDIs als auch
+   synchron zusammengeführte Kit-Arrangements (`ml/kit_merger.py`) identisch tokenisiert.
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from dataclasses import dataclass
@@ -28,8 +31,10 @@ import mido
 import yaml
 
 # ---------------------------------------------------------------------------
-# 1. Kanonisches Vokabular (feste, leicht erweiterbare Token-Definition)
+# 1. Kanonisches Vokabular (REMI+ v2)
 # ---------------------------------------------------------------------------
+
+TOKENIZER_VERSION = "remi_plus_v2"
 
 STEPS_PER_BEAT = 12  # 1/4 = 12, 1/8 = 6, 1/16 = 3, 1/8-Triole = 4, 1/16-Triole = 2
 MAX_BAR_POS = 71     # Reicht bis 6/4 (72 Schritte: 0..71)
@@ -39,6 +44,34 @@ VELOCITY_BINS = 16   # 1..16 (je 8 MIDI-Velocity-Stufen)
 DURATION_STEPS: list[int] = list(range(1, 49)) + [54, 60, 66, 72, 84, 96, 120, 144, 168, 192]
 
 SPECIAL_TOKENS = ["PAD", "BOS", "EOS", "UNK"]
+
+CANONICAL_TYPES = [
+    "TYPE_SYMPHONY",
+    "TYPE_KIT_ARRANGEMENT",
+    "TYPE_MELODY_LOOP",
+    "TYPE_RHYTHM_LOOP",
+    "TYPE_INSTRUMENT_PHRASE",
+    "TYPE_OWN_SONG",
+]
+
+TYPE_LABELS_DE: dict[str, str] = {
+    "TYPE_SYMPHONY": "Symphonie / Voll-Partitur",
+    "TYPE_KIT_ARRANGEMENT": "Kit-Arrangement (Mehrspur)",
+    "TYPE_MELODY_LOOP": "Melodie-Loop",
+    "TYPE_RHYTHM_LOOP": "Rhythmus- / Drum-Loop",
+    "TYPE_INSTRUMENT_PHRASE": "Instrumenten-Phrase / Solo",
+    "TYPE_OWN_SONG": "Eigene Komposition",
+}
+
+CANONICAL_TIERS = [
+    "TIER_CURATED",
+    "TIER_LIBRARY",
+]
+
+TIER_LABELS_DE: dict[str, str] = {
+    "TIER_CURATED": "Kuratiert / Fokus (Kits, BEST, Eigene, Klassik)",
+    "TIER_LIBRARY": "Basis-Library (Gesamtkorpus)",
+}
 
 CANONICAL_VOICES = [
     "VOICE_STRINGS_SHORT",
@@ -56,6 +89,12 @@ CANONICAL_VOICES = [
     "VOICE_FX_OTHER",
 ]
 
+CANONICAL_HAS_VOICES = [v.replace("VOICE_", "HAS_", 1) for v in CANONICAL_VOICES]
+
+VOICE_TO_HAS_TOKEN: dict[str, str] = {
+    v: v.replace("VOICE_", "HAS_", 1) for v in CANONICAL_VOICES
+}
+
 VOICE_LABELS_DE: dict[str, str] = {
     "VOICE_STRINGS_SHORT": "Streicher (Kurz / Spiccato / Staccato)",
     "VOICE_STRINGS_LONG": "Streicher (Lang / Legato / Sustain)",
@@ -66,15 +105,14 @@ VOICE_LABELS_DE: dict[str, str] = {
     "VOICE_CHOIR_VOCAL": "Chor / Vocal",
     "VOICE_KEYS_PIANO": "Piano / Keys",
     "VOICE_SYNTH": "Synth / Pads / Leads",
-    "VOICE_GUITAR_PLUCKED": "Gitarre / Zupfinstrumente",
+    "VOICE_GUITAR_PLUCKED": "Gitarre / Harfe / Zupfinstrumente",
     "VOICE_BASS": "Bass / Sub-Bass",
-    "VOICE_DRUMS_PERC": "Drums / Percussion",
+    "VOICE_DRUMS_PERC": "Drums / Percussion / Pauken",
     "VOICE_FX_OTHER": "FX / Textur",
 }
 
 # GM-Programm-Mapping für spätere Rückwandlung (Tokens -> MIDI -> Piano-Roll / SF2)
 VOICE_TO_GM_PROGRAM: dict[str, tuple[int, bool]] = {
-    # (gm_program, is_drum_channel_9)
     "VOICE_STRINGS_SHORT": (45, False),   # Pizzicato / Short Strings
     "VOICE_STRINGS_LONG": (48, False),    # String Ensemble 1
     "VOICE_BRASS_SHORT": (61, False),     # Brass Section
@@ -93,6 +131,9 @@ VOICE_TO_GM_PROGRAM: dict[str, tuple[int, bool]] = {
 CANONICAL_GENRES = [
     "GENRE_ORCHESTRAL",
     "GENRE_HYBRID_ORCHESTRAL",
+    "GENRE_CINEMATIC",
+    "GENRE_CLASSICAL",
+    "GENRE_GAME",
     "GENRE_HIP_HOP",
     "GENRE_TRAP",
     "GENRE_POP",
@@ -157,14 +198,17 @@ CANONICAL_TIMESIGS = [
 
 
 def build_vocab() -> tuple[dict[str, int], dict[int, str]]:
-    """Erstellt die feste Token <-> ID Tabelle."""
+    """Erstellt die feste Token <-> ID Tabelle (REMI+ v2)."""
     tokens: list[str] = []
     tokens.extend(SPECIAL_TOKENS)
+    tokens.extend(CANONICAL_TYPES)
+    tokens.extend(CANONICAL_TIERS)
     tokens.extend(CANONICAL_GENRES)
     tokens.extend(CANONICAL_MOODS)
     tokens.extend(CANONICAL_KEYS)
     tokens.extend(CANONICAL_TEMPOS)
     tokens.extend(CANONICAL_TIMESIGS)
+    tokens.extend(CANONICAL_HAS_VOICES)
     tokens.extend(CANONICAL_SECTIONS)
     tokens.append("BAR")
     tokens.extend(f"POS_{i}" for i in range(MAX_BAR_POS + 1))
@@ -248,12 +292,45 @@ SHORT_ARTICULATION_KEYWORDS = (
 )
 
 
+def normalize_type_token(raw_type: str | None) -> str:
+    val = (raw_type or "").strip().upper()
+    if val in TOKEN_TO_ID and val.startswith("TYPE_"):
+        return val
+    low = val.lower()
+    if "own" in low or "full_track" in low or "eigen" in low:
+        return "TYPE_OWN_SONG"
+    if "kit" in low or "arrangement" in low:
+        return "TYPE_KIT_ARRANGEMENT"
+    if "rhythm" in low or "drum" in low:
+        return "TYPE_RHYTHM_LOOP"
+    if "loop" in low or "melod" in low:
+        return "TYPE_MELODY_LOOP"
+    if "phrase" in low or "solo" in low or "instrument" in low:
+        return "TYPE_INSTRUMENT_PHRASE"
+    return "TYPE_SYMPHONY"
+
+
+def normalize_tier_token(raw_tier: str | None) -> str:
+    val = (raw_tier or "").strip().upper()
+    if val in TOKEN_TO_ID and val.startswith("TIER_"):
+        return val
+    if "curat" in val.lower() or "best" in val.lower() or "own" in val.lower():
+        return "TIER_CURATED"
+    return "TIER_LIBRARY"
+
+
 def normalize_genre_token(genre: str | None, subgenres: list[str] | None = None) -> str:
     raw = (genre or "").strip().lower()
     subs = " ".join(subgenres or []).lower()
     if "hybrid" in raw:
         return "GENRE_HYBRID_ORCHESTRAL"
-    if "orchestr" in raw or "cinematic" in raw or "film" in raw or "trailer" in raw:
+    if "classic" in raw or "klassik" in raw:
+        return "GENRE_CLASSICAL"
+    if "game" in raw or "vgm" in raw:
+        return "GENRE_GAME"
+    if "cinematic" in raw or "trailer" in raw or "film" in raw:
+        return "GENRE_HYBRID_ORCHESTRAL" if "hybrid" in subs else "GENRE_CINEMATIC"
+    if "orchestr" in raw:
         return "GENRE_HYBRID_ORCHESTRAL" if "hybrid" in subs else "GENRE_ORCHESTRAL"
     if "trap" in raw or "drill" in raw:
         return "GENRE_TRAP"
@@ -269,7 +346,7 @@ def normalize_genre_token(genre: str | None, subgenres: list[str] | None = None)
         return "GENRE_RNB_SOUL"
     if "jazz" in raw or "bigband" in raw or "big band" in raw or "swing" in raw:
         return "GENRE_JAZZ_BIGBAND"
-    if "acoust" in raw or "akust" in raw:
+    if "acoust" in raw or "akust" in raw or "vintage" in raw:
         return "GENRE_ACOUSTIC"
     return "GENRE_OTHER"
 
@@ -392,7 +469,6 @@ def map_track_to_voice(
     if fam in ("fx_other", "fx") or rol == "fx":
         return "VOICE_FX_OTHER"
 
-    # Fallback über Spurnamen (falls kein Sidecar vorhanden, z. B. später bei LIBRARY-MIDI)
     if re.search(r"drum|kick|snare|hat|clap|perc|taiko|timp|dhol|djun|tom|cymb|shaker|rim|piatti|tamb", name_low):
         return "VOICE_DRUMS_PERC"
     if re.search(r"bass|808|sub", name_low):
@@ -403,7 +479,7 @@ def map_track_to_voice(
         return "VOICE_BRASS_SHORT" if is_short else "VOICE_BRASS_LONG"
     if re.search(r"flute|oboe|clar|bassoon|basson|woodwind|ww", name_low):
         return "VOICE_WOODWINDS_SHORT" if is_short else "VOICE_WOODWINDS_LONG"
-    if re.search(r"choir|chor|vox|voice|vocal|jenny|alto|soprano", name_low):
+    if re.search(r"choir|\bchor\b|\bvox\b|voice|vocal|jenny|alto|soprano", name_low):
         return "VOICE_CHOIR_VOCAL"
     if re.search(r"guit|gitar|harp|pluck|banjo", name_low):
         return "VOICE_GUITAR_PLUCKED"
@@ -426,7 +502,7 @@ def get_token_category(token: str) -> str:
     """Kategorie für farbcodierte Darstellung im Token-Inspektor."""
     if token in SPECIAL_TOKENS:
         return "special"
-    if token.startswith(("GENRE_", "MOOD_", "KEY_", "TEMPO_", "TIMESIG_")):
+    if token.startswith(("TYPE_", "TIER_", "GENRE_", "MOOD_", "KEY_", "TEMPO_", "TIMESIG_", "HAS_")):
         return "header"
     if token.startswith(("BAR", "SECTION_")):
         return "structure"
@@ -446,8 +522,9 @@ def get_token_category(token: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. MIDI + Sidecar einlesen & in Tokens übersetzen
+# 3. MIDI + Sidecar einlesen & in REMI+ v2 Tokens übersetzen
 # ---------------------------------------------------------------------------
+
 
 def load_sidecar_yaml(txt_path: Path | None) -> dict[str, Any]:
     if not txt_path or not txt_path.exists():
@@ -484,6 +561,9 @@ class TokenizedSong:
     voice_mapping: list[dict[str, Any]]
     bpm: float | None
     time_signature: str
+    type_token: str = "TYPE_SYMPHONY"
+    tier_token: str = "TIER_LIBRARY"
+    active_voices: list[str] | None = None
 
 
 def _build_bar_grid(
@@ -511,7 +591,6 @@ def _build_bar_grid(
         _, num, den = time_sigs[ts_idx]
         ticks_per_bar = max(1, int(round(ppqn * num * (4.0 / den))))
         next_tick = cur_tick + ticks_per_bar
-        # Falls ein Taktartwechsel mitten im Takt liegt, dort schneiden
         if ts_idx + 1 < len(time_sigs) and cur_tick < time_sigs[ts_idx + 1][0] < next_tick:
             next_tick = time_sigs[ts_idx + 1][0]
             ticks_per_bar = max(1, next_tick - cur_tick)
@@ -524,32 +603,35 @@ def _build_bar_grid(
     return bars
 
 
-def tokenize_midi_file(
+def extract_notes_from_midi(
     midi_path: Path,
+    *,
     sidecar_meta: dict[str, Any] | None = None,
     relative_path_hint: str | None = None,
-) -> TokenizedSong:
-    """Liest eine MIDI-Datei + optionale Sidecar-Metadaten ein und erzeugt REMI+ Tokens.
+    target_ppqn: int | None = None,
+    track_index_offset: int = 0,
+    prefer_filename_stem: bool = False,
+) -> tuple[
+    list[ExtractedNote],
+    list[dict[str, Any]],
+    list[tuple[int, float]],
+    list[tuple[int, int, int]],
+    int,
+]:
+    """Liest alle Noten einer MIDI-Datei sauber kanalgetrennt `(track, channel)` ein.
 
-    Falls keine `.txt`-Sidecar-Metadaten existieren (z. B. bei LIBRARY-MIDI), werden
-    Genre, Stimme (inkl. Kurz/Lang über Notendauer), Tonart (Dateiname oder Krumhansl)
-    und Tempo automatisch ermittelt!
+    Unterstützt optionale PPQN-Normierung (`target_ppqn`) für synchrones Kit-Merging!
     """
-    from .library_analyzer import (
-        build_auto_sidecar_meta,
-        infer_library_track_voice,
-        median_beats_from_durations,
-    )
+    from .library_analyzer import infer_library_track_voice, median_beats_from_durations
 
-    has_sidecar = bool(sidecar_meta)
     meta = dict(sidecar_meta) if sidecar_meta else {}
     rel_hint = relative_path_hint or midi_path.name
 
     mf = mido.MidiFile(str(midi_path))
-    ppqn = max(1, mf.ticks_per_beat)
-    ticks_per_step = ppqn / float(STEPS_PER_BEAT)
+    src_ppqn = max(1, mf.ticks_per_beat)
+    out_ppqn = int(target_ppqn) if target_ppqn else src_ppqn
+    tick_scale = out_ppqn / float(src_ppqn)
 
-    # Sidecar-Spurmetadaten nach spur_index UND nach Spurnamen indizieren
     meta_by_index: dict[int, dict[str, Any]] = {}
     meta_by_name: dict[str, dict[str, Any]] = {}
     for item in meta.get("spuren_metadaten") or []:
@@ -569,109 +651,161 @@ def tokenize_midi_file(
 
     for track_idx, track in enumerate(mf.tracks):
         abs_tick = 0
-        active_notes: dict[tuple[int, int], list[tuple[int, int]]] = {}
-        track_notes_count = 0
-        channels_used: set[int] = set()
-        first_program: int | None = None
+        active_notes: dict[tuple[int, int], list[tuple[int, int, int | None]]] = {}
+        current_prog_by_ch: dict[int, int] = {}
+        first_prog_by_ch: dict[int, int] = {}
+        notes_by_ch: dict[int, list[tuple[int, int, int, int]]] = {}  # ch -> [(start, dur, pitch, vel)]
         track_name = (track.name or "").replace("\x00", "").strip() or f"Spur {track_idx}"
 
-        # Passende Sidecar-Spur suchen
         tmeta = meta_by_index.get(track_idx) or meta_by_name.get(track_name.strip().lower())
-
-        track_temp_notes: list[tuple[int, int, int, int, int]] = []  # start, dur, pitch, vel, ch
 
         for msg in track:
             abs_tick += msg.time
             if msg.is_meta:
                 if msg.type == "set_tempo" and msg.tempo > 0:
-                    tempos.append((abs_tick, 60_000_000.0 / msg.tempo))
+                    tempos.append((int(round(abs_tick * tick_scale)), 60_000_000.0 / msg.tempo))
                 elif msg.type == "time_signature":
-                    time_sigs.append((abs_tick, int(msg.numerator), int(msg.denominator)))
+                    time_sigs.append(
+                        (int(round(abs_tick * tick_scale)), int(msg.numerator), int(msg.denominator))
+                    )
                 continue
 
-            if msg.type == "program_change" and first_program is None:
-                first_program = int(msg.program)
+            ch = getattr(msg, "channel", 0)
+            if msg.type == "program_change":
+                prog_val = int(msg.program)
+                current_prog_by_ch[ch] = prog_val
+                if ch not in first_prog_by_ch:
+                    first_prog_by_ch[ch] = prog_val
             elif msg.type == "note_on" and msg.velocity > 0:
-                ch = getattr(msg, "channel", 0)
-                channels_used.add(ch)
-                active_notes.setdefault((ch, msg.note), []).append((abs_tick, msg.velocity))
+                active_notes.setdefault((ch, msg.note), []).append(
+                    (abs_tick, msg.velocity, current_prog_by_ch.get(ch))
+                )
             elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
-                ch = getattr(msg, "channel", 0)
                 stack = active_notes.get((ch, msg.note))
                 if stack:
-                    start_t, vel = stack.pop(0)
+                    start_t, vel, _prog = stack.pop(0)
                     dur_t = max(1, abs_tick - start_t)
-                    track_temp_notes.append((start_t, dur_t, msg.note, vel, ch))
-                    track_notes_count += 1
+                    notes_by_ch.setdefault(ch, []).append((start_t, dur_t, msg.note, vel))
 
-        # Offene Noten am Ende sauber schließen
+        # Offene Noten am Spur-Ende sauber schließen
         for (ch, pitch), stack in active_notes.items():
-            for start_t, vel in stack:
+            for start_t, vel, _prog in stack:
                 dur_t = max(1, abs_tick - start_t)
-                track_temp_notes.append((start_t, dur_t, pitch, vel, ch))
-                track_notes_count += 1
+                notes_by_ch.setdefault(ch, []).append((start_t, dur_t, pitch, vel))
 
-        if track_notes_count == 0:
+        if not notes_by_ch:
             continue
 
-        is_drum_ch = len(channels_used) > 0 and all(ch == 9 for ch in channels_used)
-        if tmeta:
-            voice = map_track_to_voice(
-                family=tmeta.get("instrumentenfamilie"),
-                articulation=tmeta.get("artikulation"),
-                role=tmeta.get("musikalische_rolle"),
-                track_name=track_name,
-                is_drum_channel=is_drum_ch,
-            )
-        else:
-            med_beats = median_beats_from_durations([d for _, d, _, _, _ in track_temp_notes], ppqn)
-            voice = infer_library_track_voice(
-                track_name=track_name,
-                relative_path=rel_hint,
-                median_dur_beats=med_beats,
-                gm_program=first_program,
-                is_drum_channel=is_drum_ch,
-            )
-        is_drum_voice = voice == "VOICE_DRUMS_PERC"
+        # Kanalgetrennt verarbeiten: löst Typ-0-MIDIs & Multi-Channel-Spuren in SymphonyNet sauber auf!
+        multi_ch = len(notes_by_ch) > 1
+        for ch in sorted(notes_by_ch.keys()):
+            ch_notes = notes_by_ch[ch]
+            if not ch_notes:
+                continue
+            is_drum_ch = ch == 9
+            ch_prog = first_prog_by_ch.get(ch)
+            eff_track_name = f"{track_name} (Ch {ch + 1})" if multi_ch else track_name
 
-        voice_mapping.append(
-            {
-                "track_index": track_idx,
-                "track_name": track_name,
-                "note_count": track_notes_count,
-                "source_family": (tmeta or {}).get("instrumentenfamilie") or "auto-library",
-                "source_articulation": (tmeta or {}).get("artikulation") or ("auto-short" if voice.endswith("_SHORT") else "auto"),
-                "source_role": (tmeta or {}).get("musikalische_rolle") or "-",
-                "voice_token": voice,
-                "voice_label": VOICE_LABELS_DE.get(voice, voice),
-            }
-        )
-
-        for start_t, dur_t, pitch, vel, _ch in track_temp_notes:
-            notes.append(
-                ExtractedNote(
-                    start_tick=start_t,
-                    duration_tick=dur_t,
-                    pitch=pitch,
-                    velocity=vel,
-                    voice=voice,
-                    is_drum=is_drum_voice,
-                    track_index=track_idx,
+            if tmeta and not multi_ch:
+                voice = map_track_to_voice(
+                    family=tmeta.get("instrumentenfamilie"),
+                    articulation=tmeta.get("artikulation"),
+                    role=tmeta.get("musikalische_rolle"),
+                    track_name=track_name,
+                    is_drum_channel=is_drum_ch,
                 )
+            else:
+                med_beats = median_beats_from_durations([d for _, d, _, _ in ch_notes], src_ppqn)
+                voice = infer_library_track_voice(
+                    track_name=track_name,
+                    relative_path=rel_hint,
+                    median_dur_beats=med_beats,
+                    gm_program=ch_prog,
+                    is_drum_channel=is_drum_ch,
+                    prefer_filename_stem=prefer_filename_stem and not multi_ch,
+                )
+
+            is_drum_voice = voice == "VOICE_DRUMS_PERC"
+            voice_mapping.append(
+                {
+                    "track_index": track_index_offset + track_idx,
+                    "channel": ch,
+                    "track_name": eff_track_name,
+                    "note_count": len(ch_notes),
+                    "source_family": (tmeta or {}).get("instrumentenfamilie")
+                    or (f"GM {ch_prog}" if ch_prog is not None else "auto-library"),
+                    "source_articulation": (tmeta or {}).get("artikulation")
+                    or ("auto-short" if voice.endswith("_SHORT") else "auto"),
+                    "source_role": (tmeta or {}).get("musikalische_rolle") or "-",
+                    "voice_token": voice,
+                    "voice_label": VOICE_LABELS_DE.get(voice, voice),
+                }
             )
 
-    # Falls kein Sidecar vorhanden war -> automatisch Genre, Tonart (Dateiname / Krumhansl) & BPM ableiten!
+            for start_t, dur_t, pitch, vel in ch_notes:
+                s_scaled = int(round(start_t * tick_scale))
+                d_scaled = max(1, int(round(dur_t * tick_scale)))
+                notes.append(
+                    ExtractedNote(
+                        start_tick=s_scaled,
+                        duration_tick=d_scaled,
+                        pitch=pitch,
+                        velocity=vel,
+                        voice=voice,
+                        is_drum=is_drum_voice,
+                        track_index=track_index_offset + track_idx,
+                    )
+                )
+
+    return notes, voice_mapping, tempos, time_sigs, out_ppqn
+
+
+def tokenize_extracted_notes(
+    *,
+    notes: list[ExtractedNote],
+    voice_mapping: list[dict[str, Any]],
+    tempos: list[tuple[int, float]],
+    time_sigs: list[tuple[int, int, int]],
+    ppqn: int,
+    relative_path_hint: str,
+    sidecar_meta: dict[str, Any] | None = None,
+    is_merged_kit: bool = False,
+) -> TokenizedSong:
+    """Gemeinsamer REMI+ v2 Encoder für einzelne MIDIs und gemergte Multi-Stem-Kits."""
+    from .library_analyzer import build_auto_sidecar_meta, infer_tier_from_path, infer_type_from_path
+
+    has_sidecar = bool(sidecar_meta)
+    meta = dict(sidecar_meta) if sidecar_meta else {}
+    ticks_per_step = ppqn / float(STEPS_PER_BEAT)
+
     midi_first_bpm: float | None = None
     if tempos:
-        tempos.sort(key=lambda x: x[0])
+        tempos = sorted(tempos, key=lambda x: x[0])
         midi_first_bpm = tempos[0][1]
 
+    # Vorab Taktanzahl schätzen für Typ-Erkennung
+    approx_bars = 0
+    if notes:
+        max_tick_pre = max(n.start_tick + n.duration_tick for n in notes)
+        bars_pre = _build_bar_grid(ppqn, time_sigs, max_tick_pre)
+        approx_bars = len(bars_pre)
+    else:
+        bars_pre = []
+
+    active_tracks_cnt = len(voice_mapping)
     if not has_sidecar:
         melodic_pd = [(n.pitch, n.duration_tick / float(ppqn)) for n in notes if not n.is_drum]
         is_drum_only = len(notes) > 0 and len(melodic_pd) == 0
-        meta = build_auto_sidecar_meta(rel_hint, melodic_pd, midi_first_bpm, is_drum_only)
+        meta = build_auto_sidecar_meta(
+            relative_path_hint,
+            melodic_pd,
+            midi_first_bpm,
+            is_drum_only,
+            is_merged_kit=is_merged_kit,
+            active_tracks=active_tracks_cnt,
+            total_bars=approx_bars,
+        )
 
-    # BPM & Taktart bestimmen (Sidecar/Auto oder MIDI)
     primary_bpm: float | None = None
     if isinstance(meta.get("tempo_bpm"), (int, float)):
         primary_bpm = float(meta["tempo_bpm"])
@@ -679,18 +813,55 @@ def tokenize_midi_file(
         primary_bpm = midi_first_bpm
 
     if time_sigs:
-        time_sigs.sort(key=lambda x: x[0])
+        time_sigs = sorted(time_sigs, key=lambda x: x[0])
         primary_ts = f"{time_sigs[0][1]}/{time_sigs[0][2]}"
     else:
         primary_ts = str(meta.get("taktart") or "4/4").split(" ")[0]
 
-    # Conditioning-Kopfzeile erstellen
-    header_tokens: list[str] = ["BOS"]
-    header_tokens.append(normalize_genre_token(meta.get("hauptstil"), meta.get("substil")))
+    # Typ & Qualitäts-Stufe bestimmen
+    raw_type = meta.get("dateityp")
+    if has_sidecar:
+        type_tok = normalize_type_token(
+            "TYPE_OWN_SONG" if str(meta.get("herkunft") or "").lower() != "library" else raw_type
+        )
+        tier_tok = "TIER_CURATED"
+    else:
+        type_tok = normalize_type_token(
+            raw_type
+            or infer_type_from_path(
+                relative_path_hint,
+                has_sidecar=False,
+                is_merged_kit=is_merged_kit,
+                active_tracks=active_tracks_cnt,
+                total_bars=approx_bars,
+            )
+        )
+        tier_tok = normalize_tier_token(
+            meta.get("tier")
+            or infer_tier_from_path(
+                relative_path_hint,
+                has_sidecar=False,
+                is_merged_kit=is_merged_kit,
+            )
+        )
+
+    # Aktive Stimmen im Stück (in fester kanonischer Reihenfolge -> HAS_*-Tokens!)
+    present_voice_set = {n.voice for n in notes if n.voice in VOICE_TO_HAS_TOKEN}
+    active_voices_sorted = [v for v in CANONICAL_VOICES if v in present_voice_set]
+    has_voice_tokens = [VOICE_TO_HAS_TOKEN[v] for v in active_voices_sorted]
+
+    # Conditioning-Kopfzeile (REMI+ v2)
+    header_tokens: list[str] = [
+        "BOS",
+        type_tok,
+        tier_tok,
+        normalize_genre_token(meta.get("hauptstil"), meta.get("substil")),
+    ]
     header_tokens.extend(normalize_mood_tokens(meta.get("stimmung")))
     header_tokens.append(normalize_key_token(meta.get("tonart")))
     header_tokens.append(normalize_tempo_token(primary_bpm))
     header_tokens.append(normalize_timesig_token(primary_ts))
+    header_tokens.extend(has_voice_tokens)
 
     if not notes:
         all_tokens = header_tokens + ["EOS"]
@@ -706,22 +877,19 @@ def tokenize_midi_file(
             voice_mapping=voice_mapping,
             bpm=primary_bpm,
             time_signature=primary_ts,
+            type_token=type_tok,
+            tier_token=tier_tok,
+            active_voices=active_voices_sorted,
         )
 
-    max_tick = max(n.start_tick + n.duration_tick for n in notes)
-    bars = _build_bar_grid(ppqn, time_sigs, max_tick)
-
-    # Abschnitte aus Sidecar (Taktnummer -> SECTION-Token)
+    bars = bars_pre
     section_starts: dict[int, str] = {}
     for sec in meta.get("abschnitte") or []:
         if isinstance(sec, dict) and isinstance(sec.get("von_takt"), int):
             section_starts[sec["von_takt"]] = normalize_section_token(sec.get("name"))
 
-    # Noten auf Takte verteilen
-    notes_by_bar: dict[int, list[tuple[int, int, int, int, str, bool]]] = {}
+    notes_by_bar: dict[int, list[tuple[int, int, int, int, str, bool, int]]] = {}
     bar_starts = [b[1] for b in bars]
-
-    import bisect
 
     for n in notes:
         b_idx = bisect.bisect_right(bar_starts, n.start_tick) - 1
@@ -733,10 +901,9 @@ def tokenize_midi_file(
         vel_bin = quantize_velocity(n.velocity)
         voice_order = CANONICAL_VOICES.index(n.voice) if n.voice in CANONICAL_VOICES else 99
         notes_by_bar.setdefault(bar_num, []).append(
-            (pos_steps, voice_order, n.pitch, vel_bin, n.voice, n.is_drum, dur_steps)  # type: ignore[arg-type]
+            (pos_steps, voice_order, n.pitch, vel_bin, n.voice, n.is_drum, dur_steps)
         )
 
-    # Führende komplett leere Takte überspringen, damit der Transformer nicht erst 8 leere Takte lernt
     active_bar_nums = sorted(notes_by_bar.keys())
     first_active_bar = active_bar_nums[0]
     last_active_bar = active_bar_nums[-1]
@@ -762,16 +929,15 @@ def tokenize_midi_file(
             continue
 
         # Deterministische Reihenfolge innerhalb jedes Takts:
-        # Position -> Stimme -> Tonhöhe -> höchste Velocity -> längste Dauer (beim Deduplizieren gewinnt die stärkste Note)
+        # Position -> Stimme -> Tonhöhe -> höchste Velocity -> längste Dauer
         bar_events.sort(key=lambda e: (e[0], e[1], e[2], -e[3], -e[6]))
 
         last_pos = -1
-        last_voice = ""
-        # Duplikate (gleiche Pos + Stimme + Tonhöhe) innerhalb eines Quantisierungsrasters vermeiden
+        last_voice = ""  # Nur am Takt-Anfang zurücksetzen (spart ~20-25 % Tokens bei Solo/Phrasen!)
         seen_at_pos: set[tuple[int, str, int]] = set()
 
         for ev in bar_events:
-            pos_steps, _v_ord, pitch, vel_bin, voice, is_drum, dur_steps = ev  # type: ignore[misc]
+            pos_steps, _v_ord, pitch, vel_bin, voice, is_drum, dur_steps = ev
             dedup_key = (pos_steps, voice, pitch)
             if dedup_key in seen_at_pos:
                 continue
@@ -780,7 +946,6 @@ def tokenize_midi_file(
             if pos_steps != last_pos:
                 body_tokens.append(f"POS_{pos_steps}")
                 last_pos = pos_steps
-                last_voice = ""  # Stimme nach Positionswechsel klar angeben für hohe Lesbarkeit & Stabilität
 
             if voice != last_voice:
                 body_tokens.append(voice)
@@ -807,21 +972,51 @@ def tokenize_midi_file(
         voice_mapping=voice_mapping,
         bpm=primary_bpm,
         time_signature=primary_ts,
+        type_token=type_tok,
+        tier_token=tier_tok,
+        active_voices=active_voices_sorted,
+    )
+
+
+def tokenize_midi_file(
+    midi_path: Path,
+    sidecar_meta: dict[str, Any] | None = None,
+    relative_path_hint: str | None = None,
+) -> TokenizedSong:
+    """Liest eine MIDI-Datei + optionale Sidecar-Metadaten ein und erzeugt REMI+ v2 Tokens."""
+    rel_hint = relative_path_hint or midi_path.name
+    notes, voice_mapping, tempos, time_sigs, ppqn = extract_notes_from_midi(
+        midi_path,
+        sidecar_meta=sidecar_meta,
+        relative_path_hint=rel_hint,
+    )
+    return tokenize_extracted_notes(
+        notes=notes,
+        voice_mapping=voice_mapping,
+        tempos=tempos,
+        time_sigs=time_sigs,
+        ppqn=ppqn,
+        relative_path_hint=rel_hint,
+        sidecar_meta=sidecar_meta,
+        is_merged_kit=False,
     )
 
 
 # ---------------------------------------------------------------------------
-# 4. Rückwandlung: Tokens -> MIDI (direkt einsatzbereit für Schritt 3 & Tests!)
+# 4. Rückwandlung: Tokens -> MIDI (kompatibel mit REMI+ v1 UND v2!)
 # ---------------------------------------------------------------------------
 
+
 def detokenize_to_midi(tokens: list[str], ppqn: int = 480) -> mido.MidiFile:
-    """Wandelt eine REMI+ Token-Sequenz zurück in eine abspielbare Mehrspur-MIDI-Datei."""
+    """Wandelt eine REMI+ v1/v2 Token-Sequenz zurück in eine abspielbare Mehrspur-MIDI-Datei."""
     mf = mido.MidiFile(ticks_per_beat=ppqn)
     ticks_per_step = ppqn / float(STEPS_PER_BEAT)
 
     bpm = 120.0
     ts_num, ts_den = 4, 4
-    for tok in tokens[:20]:
+    for tok in tokens[:40]:
+        if tok == "BAR":
+            break
         if tok.startswith("TEMPO_") and tok != "TEMPO_UNKNOWN":
             try:
                 bpm = float(tok.split("_", 1)[1])
@@ -837,14 +1032,12 @@ def detokenize_to_midi(tokens: list[str], ppqn: int = 480) -> mido.MidiFile:
 
     ticks_per_bar = int(round(ppqn * ts_num * (4.0 / ts_den)))
 
-    # Meta-Spur 0 (Tempo & Taktart)
     meta_track = mido.MidiTrack()
     meta_track.name = "Tempo & TimeSig"
     meta_track.append(mido.MetaMessage("set_tempo", tempo=int(round(60_000_000.0 / bpm)), time=0))
     meta_track.append(mido.MetaMessage("time_signature", numerator=ts_num, denominator=ts_den, time=0))
     mf.tracks.append(meta_track)
 
-    # Events je Stimme sammeln: (abs_tick, is_note_on, pitch, vel)
     voice_events: dict[str, list[tuple[int, int, int, int]]] = {}
 
     bar_idx = -1
@@ -875,7 +1068,6 @@ def detokenize_to_midi(tokens: list[str], ppqn: int = 480) -> mido.MidiFile:
                 continue
             vel_bin = 10
             dur_steps = 6
-            # Nachfolgende VEL / DUR einsammeln
             if i + 1 < n_tok and tokens[i + 1].startswith("VEL_"):
                 try:
                     vel_bin = int(tokens[i + 1].split("_", 1)[1])
@@ -899,7 +1091,6 @@ def detokenize_to_midi(tokens: list[str], ppqn: int = 480) -> mido.MidiFile:
             ev_list.append((start_tick + dur_tick, 0, pitch, 0))
         i += 1
 
-    # Pro aktiver Stimme eine saubere MIDI-Spur schreiben
     melodic_channel = 0
     for voice in CANONICAL_VOICES:
         ev_list = voice_events.get(voice)
@@ -919,7 +1110,6 @@ def detokenize_to_midi(tokens: list[str], ppqn: int = 480) -> mido.MidiFile:
         if not is_drum:
             tr.append(mido.Message("program_change", program=prog, channel=ch, time=0))
 
-        # Note-Off (0) vor Note-On (1) am gleichen Tick sortieren
         ev_list.sort(key=lambda x: (x[0], x[1], x[2]))
         last_tick = 0
         for abs_t, is_on, pitch, vel in ev_list:

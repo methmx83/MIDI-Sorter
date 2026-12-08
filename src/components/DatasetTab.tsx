@@ -101,7 +101,7 @@ function tokenBadgeClass(category: TokenCategory): string {
 }
 
 const TOKEN_LEGEND: Array<{ category: TokenCategory; label: string; hint: string }> = [
-  { category: 'header', label: 'Kopfzeile', hint: 'Genre, Mood, Tonart, Tempo, Taktart' },
+  { category: 'header', label: 'Kopfzeile', hint: 'Typ, Fokus-Stufe, Genre, Mood, Tonart, Tempo, Besetzung (HAS_*)' },
   { category: 'structure', label: 'BAR / Abschnitt', hint: 'Neuer Takt oder Song-Abschnitt' },
   { category: 'time', label: 'POS', hint: 'Position im Takt (12 Schritte/Beat)' },
   { category: 'voice', label: 'VOICE', hint: 'Eine der 13 musikalischen Stimmen' },
@@ -148,13 +148,15 @@ export const DatasetTab: React.FC = () => {
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [showTrackMapping, setShowTrackMapping] = useState<boolean>(false);
 
-  // Snapshot-Builder State (Multi-Core Async)
-  const [snapshotName, setSnapshotName] = useState<string>('library_base_v1');
+  // Snapshot-Builder State (Multi-Core Async v2)
+  const [snapshotName, setSnapshotName] = useState<string>('library_base_v2');
   const [buildScope, setBuildScope] = useState<'valid' | 'reviewed' | 'keep'>('valid');
   const [valRatioPct, setValRatioPct] = useState<number>(10);
   const [requireTxt, setRequireTxt] = useState<boolean>(false);
   const [dedupeMode, setDedupeMode] = useState<'transposition' | 'exact' | 'none'>('transposition');
-  const [minNotes, setMinNotes] = useState<number>(8);
+  const [minNotes, setMinNotes] = useState<number>(16);
+  const [minBars, setMinBars] = useState<number>(2);
+  const [mergeKits, setMergeKits] = useState<boolean>(true);
 
   const [buildStatus, setBuildStatus] = useState<AsyncDatasetBuildStatus | null>(null);
   const [buildError, setBuildError] = useState<string | null>(null);
@@ -179,15 +181,19 @@ export const DatasetTab: React.FC = () => {
   const applySmartBuildDefaults = useCallback((scan: DatasetScanResponse) => {
     const isLib = Boolean(scan.is_large_library) || scan.summary.paired_with_txt === 0;
     if (isLib) {
-      setSnapshotName('library_base_v1');
+      setSnapshotName('library_base_v2');
       setRequireTxt(false);
       setDedupeMode('transposition');
-      setMinNotes(8);
+      setMinNotes(16);
+      setMinBars(2);
+      setMergeKits(true);
     } else {
-      setSnapshotName(`own_${scan.summary.total_midi}_v1`);
+      setSnapshotName(`own_${scan.summary.total_midi}_v2`);
       setRequireTxt(scan.summary.paired_with_txt > 0);
       setDedupeMode('exact');
       setMinNotes(4);
+      setMinBars(1);
+      setMergeKits(false);
     }
   }, []);
 
@@ -336,6 +342,8 @@ export const DatasetTab: React.FC = () => {
         require_txt: requireTxt,
         dedupe_mode: dedupeMode,
         min_notes: minNotes,
+        min_bars: minBars,
+        merge_kits: mergeKits,
       });
       wasBuildingRef.current = true;
       setBuildStatus(st);
@@ -1262,23 +1270,37 @@ export const DatasetTab: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* 3. Min Notes & Sidecar Filter */}
+                  {/* 3. Min Notes, Min Bars & Auto Kit-Merging */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
-                    <label className="space-y-1 block">
-                      <span className="text-[#cfd7e3] font-medium">3. Mindest-Noten / Datei</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={64}
-                        disabled={isBuilding}
-                        value={minNotes}
-                        onChange={(e) => setMinNotes(Math.max(1, Number(e.target.value) || 8))}
-                        className="w-full px-2.5 py-1.5 rounded bg-[#12151a] border border-[#2f3744] font-mono text-[#e5ecf5] disabled:opacity-50"
-                      />
-                      <span className="text-[10px] text-[#7c8798] block">
-                        Filtert winzige 2-Noten-Schnipsel automatisch raus.
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1 block">
+                        <span className="text-[#cfd7e3] font-medium">Min. Noten</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={500}
+                          disabled={isBuilding}
+                          value={minNotes}
+                          onChange={(e) => setMinNotes(Math.max(1, Number(e.target.value) || 16))}
+                          className="w-full px-2.5 py-1.5 rounded bg-[#12151a] border border-[#2f3744] font-mono text-[#e5ecf5] disabled:opacity-50"
+                        />
+                      </label>
+                      <label className="space-y-1 block">
+                        <span className="text-[#cfd7e3] font-medium">Min. Takte</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={64}
+                          disabled={isBuilding}
+                          value={minBars}
+                          onChange={(e) => setMinBars(Math.max(1, Number(e.target.value) || 2))}
+                          className="w-full px-2.5 py-1.5 rounded bg-[#12151a] border border-[#2f3744] font-mono text-[#e5ecf5] disabled:opacity-50"
+                        />
+                      </label>
+                      <span className="col-span-2 text-[10px] text-[#7c8798] block">
+                        Filtert winzige 1-Takt-/2-Noten-Schnipsel automatisch raus.
                       </span>
-                    </label>
+                    </div>
 
                     {!scanData?.is_large_library ? (
                       <label className="space-y-1 block">
@@ -1307,12 +1329,27 @@ export const DatasetTab: React.FC = () => {
                         </label>
                       </label>
                     ) : (
-                      <div className="p-2.5 rounded bg-[#14181e] border border-[#272e3a] text-[10.5px] text-[#95a4b8] leading-relaxed">
-                        <strong className="text-[#d6e1ee] block mb-0.5">
-                          Library Auto-Tagging aktiv
-                        </strong>
-                        Genre, Stimme (Kurz/Lang), Tonart &amp; Tempo werden automatisch erkannt —
-                        keine <code>.txt</code> nötig.
+                      <div className="p-2.5 rounded bg-[#14181e] border border-[#272e3a] text-[10.5px] text-[#95a4b8] leading-relaxed space-y-1.5">
+                        <label className="flex items-start gap-2 cursor-pointer text-[#dce6f4]">
+                          <input
+                            type="checkbox"
+                            disabled={isBuilding}
+                            checked={mergeKits}
+                            onChange={(e) => setMergeKits(e.target.checked)}
+                            className="accent-[#5eb1e6] mt-0.5"
+                          />
+                          <span>
+                            <strong>Kits automatisch mergen (empfohlen)</strong>
+                            <span className="block text-[10px] text-[#8595aa]">
+                              Führt Stems in <code>Kits/*</code> (Cinematic, Ulti-kit, Mixed, Trap,
+                              Piano&amp;Strings) synchron zu Mehrspur-Arrangements zusammen.
+                            </span>
+                          </span>
+                        </label>
+                        <div className="text-[10px] text-[#7c8ca1]">
+                          REMI+ v2 Auto-Tagging: <code>TYPE_*</code>, <code>TIER_*</code>, echtes
+                          Genre, Moods &amp; Besetzung (<code>HAS_*</code>) aus deiner Ordnerstruktur.
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1412,10 +1449,14 @@ export const DatasetTab: React.FC = () => {
                         {formatNumberDe(buildSuccess.stats.val_tokens)} Tokens) ·{' '}
                         {formatBytesDe(buildSuccess.stats.disk_size_bytes)}
                       </div>
-                      {(buildSuccess.stats.skipped_transp_dupes ||
+                      {(buildSuccess.stats.merged_kits_count ||
+                        buildSuccess.stats.skipped_transp_dupes ||
                         buildSuccess.stats.skipped_exact_dupes ||
                         buildSuccess.stats.skipped_short) ? (
                         <div className="text-[10.5px] text-emerald-300/80 font-mono">
+                          {buildSuccess.stats.merged_kits_count
+                            ? `Gemerged: ${formatNumberDe(buildSuccess.stats.merged_kits_count)} Kits (aus ${formatNumberDe(buildSuccess.stats.kit_stems_merged ?? 0)} Stems) · `
+                            : ''}
                           Bereinigt: {formatNumberDe(buildSuccess.stats.skipped_transp_dupes ?? 0)}{' '}
                           Tonart-Duplikate ·{' '}
                           {formatNumberDe(buildSuccess.stats.skipped_exact_dupes ?? 0)} exakte
@@ -1490,6 +1531,24 @@ export const DatasetTab: React.FC = () => {
                               {formatBytesDe(snap.stats.disk_size_bytes)}
                             </div>
                           </div>
+                          {snap.stats.type_counts &&
+                            Object.keys(snap.stats.type_counts).length > 0 && (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {Object.entries(snap.stats.type_counts).map(([t, cnt]) => (
+                                  <span
+                                    key={t}
+                                    className="px-1.5 py-0.5 rounded bg-sky-950/45 border border-sky-800/50 text-[10px] font-mono text-sky-200"
+                                  >
+                                    {t.replace('TYPE_', '')}: {formatNumberDe(cnt)}
+                                  </span>
+                                ))}
+                                {snap.stats.merged_kits_count ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-950/45 border border-emerald-800/50 text-[10px] font-mono text-emerald-200">
+                                    Kits gemerged: {formatNumberDe(snap.stats.merged_kits_count)}
+                                  </span>
+                                ) : null}
+                              </div>
+                            )}
                           {snap.stats.genre_counts &&
                             Object.keys(snap.stats.genre_counts).length > 0 && (
                               <div className="flex flex-wrap gap-1 pt-0.5">

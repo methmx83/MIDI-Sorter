@@ -6,6 +6,7 @@ Starten mit aktivierter Conda-Env (`MIDI-Sorter_env`):
 
 from __future__ import annotations
 
+import base64
 import os
 import sys
 from pathlib import Path
@@ -27,13 +28,14 @@ from .generator import (
     delete_generated_midi,
     generate_midi_from_checkpoint,
     get_generation_options,
+    get_trained_tokens_by_run,
     list_generated_midis,
-    list_seed_songs,
+    save_uploaded_seed_midi,
 )
 from .library_builder import DATASET_BUILD_MANAGER
 from .model import MODEL_PRESETS
 from .scanner import scan_dataset_folder
-from .tokenizer import STEPS_PER_BEAT, VOCAB_SIZE
+from .tokenizer import STEPS_PER_BEAT, TOKENIZER_VERSION, VOCAB_SIZE
 from .training_manager import TRAINING_MANAGER, get_gpu_telemetry
 
 app = FastAPI(title="MIDI-Sorter ML Backend", version="0.1.0")
@@ -93,27 +95,32 @@ class InspectTokensRequest(BaseModel):
 
 
 class BuildDatasetRequest(BaseModel):
-    snapshot_name: str = Field(default="own_40_v1")
+    snapshot_name: str = Field(default="library_base_v2")
     raw_dataset_dir: str | None = None
     scope: str = Field(default="valid")  # valid | reviewed | keep
     val_ratio: float = Field(default=0.1, ge=0.0, le=0.4)
     seed: int = Field(default=42)
     require_txt: bool = Field(default=False)
     dedupe_mode: str = Field(default="transposition")  # transposition | exact | none
-    min_notes: int = Field(default=8, ge=1, le=100)
+    min_notes: int = Field(default=16, ge=1, le=500)
+    min_bars: int = Field(default=2, ge=1, le=64)
+    merge_kits: bool = Field(default=True)
 
 
 class StartTrainingRequest(BaseModel):
-    run_name: str = Field(default="mmx_mini_run1")
+    run_name: str = Field(default="mmx_large_run1")
     snapshot_name: str
-    preset: str = Field(default="mini")  # mini | small | medium
-    context_len: int = Field(default=1024, ge=128, le=4096)
-    batch_size: int = Field(default=16, ge=1, le=128)
-    max_steps: int = Field(default=1500, ge=10, le=500000)
+    preset: str = Field(default="large")  # mini | small | medium | large | xl
+    context_len: int = Field(default=4096, ge=128, le=4096)
+    batch_size: int = Field(default=8, ge=1, le=128)
+    grad_accum_steps: int = Field(default=4, ge=1, le=32)
+    pack_sequences: bool = Field(default=True)
+    curated_boost: float = Field(default=2.0, ge=1.0, le=5.0)
+    max_steps: int = Field(default=25000, ge=10, le=500000)
     learning_rate: float = Field(default=3e-4, gt=0.0, le=0.05)
     transpose_range: int = Field(default=5, ge=0, le=6)
-    eval_every: int = Field(default=50, ge=10, le=2000)
-    save_every: int = Field(default=250, ge=25, le=5000)
+    eval_every: int = Field(default=100, ge=10, le=2000)
+    save_every: int = Field(default=500, ge=25, le=5000)
     resume_checkpoint: str | None = None
     resume_mode: str = Field(default="resume")  # resume | finetune
     seed: int = Field(default=42)
@@ -123,22 +130,29 @@ class StopTrainingRequest(BaseModel):
     force: bool = False
 
 
+class UploadSeedMidiRequest(BaseModel):
+    filename: str
+    content_base64: str
+
+
 class GenerateMidiRequest(BaseModel):
     checkpoint_path: str
+    type_token: str | None = Field(default=None)
+    tier_token: str | None = Field(default=None)
     genre_token: str = Field(default="GENRE_ORCHESTRAL")
-    mood_tokens: list[str] = Field(default_factory=lambda: ["MOOD_DARK", "MOOD_EPIC"])
+    mood_tokens: list[str] = Field(default_factory=list)
     key_token: str = Field(default="KEY_E_MIN")
     tempo_bpm: int = Field(default=100, ge=40, le=200)
     time_signature_token: str = Field(default="TIMESIG_4_4")
-    section_token: str | None = Field(default="SECTION_INTRO")
+    section_token: str | None = Field(default=None)
     voice_focus: str | None = Field(default=None)
     allowed_voices: list[str] | None = Field(default=None)
-    play_mode: str = Field(default="poly")  # poly | mono
+    play_mode: str = Field(default="poly")  # poly | melodic | chords | mono
     min_pitch: int = Field(default=24, ge=0, le=115)
     max_pitch: int = Field(default=96, ge=12, le=127)
     scale_lock: bool = Field(default=False)
     target_bars: int = Field(default=16, ge=2, le=64)
-    temperature: float = Field(default=0.95, ge=0.2, le=1.8)
+    temperature: float = Field(default=0.88, ge=0.2, le=1.8)
     top_p: float = Field(default=0.92, ge=0.1, le=1.0)
     top_k: int = Field(default=48, ge=0, le=200)
     repetition_penalty: float = Field(default=1.0, ge=1.0, le=1.5)
@@ -159,7 +173,7 @@ def get_health() -> dict[str, Any]:
         "status": "ok",
         "hardware": _detect_hardware(),
         "tokenizer": {
-            "version": "remi_plus_v1",
+            "version": TOKENIZER_VERSION,
             "vocab_size": VOCAB_SIZE,
             "steps_per_beat": STEPS_PER_BEAT,
         },
@@ -245,6 +259,8 @@ def api_build_dataset_async(req: BuildDatasetRequest) -> dict[str, Any]:
             require_txt=req.require_txt,
             dedupe_mode=req.dedupe_mode,
             min_notes=req.min_notes,
+            min_bars=req.min_bars,
+            merge_kits=req.merge_kits,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -347,6 +363,9 @@ def api_start_training(req: StartTrainingRequest) -> dict[str, Any]:
             preset=req.preset,
             context_len=req.context_len,
             batch_size=req.batch_size,
+            grad_accum_steps=req.grad_accum_steps,
+            pack_sequences=req.pack_sequences,
+            curated_boost=req.curated_boost,
             max_steps=req.max_steps,
             learning_rate=req.learning_rate,
             transpose_range=req.transpose_range,
@@ -386,13 +405,29 @@ def api_delete_training_run(run_name: str) -> dict[str, Any]:
 @app.get("/api/ml/generate/options")
 def api_generate_options() -> dict[str, Any]:
     cfg = load_workspace_config()
+    runs = TRAINING_MANAGER.list_runs()
     return {
         "evaluation_dir": str(cfg.evaluation_dir),
         "options": get_generation_options(),
-        "runs": TRAINING_MANAGER.list_runs(),
+        "runs": runs,
+        "trained_tokens_by_run": get_trained_tokens_by_run(runs),
         "generated": list_generated_midis(cfg.evaluation_dir),
-        "seed_songs": list_seed_songs(Path(cfg.raw_dataset_dir)),
+        "seed_songs": [],
     }
+
+
+@app.post("/api/ml/generate/upload-seed")
+def api_upload_seed_midi(req: UploadSeedMidiRequest) -> dict[str, Any]:
+    try:
+        raw_bytes = base64.b64decode(req.content_base64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Ungültige MIDI-Daten beim Hochladen.") from exc
+    try:
+        return save_uploaded_seed_midi(req.filename, raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Seed-MIDI konnte nicht verarbeitet werden: {exc}") from exc
 
 
 @app.post("/api/ml/generate")
@@ -400,6 +435,8 @@ def api_generate_midi(req: GenerateMidiRequest) -> dict[str, Any]:
     try:
         return generate_midi_from_checkpoint(
             checkpoint_path=req.checkpoint_path,
+            type_token=req.type_token,
+            tier_token=req.tier_token,
             genre_token=req.genre_token,
             mood_tokens=req.mood_tokens,
             key_token=req.key_token,

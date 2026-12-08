@@ -4,6 +4,7 @@ import type {
   DatasetSnapshotManifest,
   GenerateOptionsResponse,
   GeneratedMidiItem,
+  GeneratorPlayMode,
   GpuTelemetryResponse,
   MlConfigResponse,
   MlHealthResponse,
@@ -13,6 +14,7 @@ import type {
   TrainingRunDetail,
   TrainingRunsListResponse,
   TrainingStatusResponse,
+  UploadedSeedMidiInfo,
 } from '../types/ml';
 
 const API_BASE = '/api/ml';
@@ -93,6 +95,8 @@ export async function startAsyncDatasetBuild(params: {
   require_txt?: boolean;
   dedupe_mode?: 'transposition' | 'exact' | 'none';
   min_notes?: number;
+  min_bars?: number;
+  merge_kits?: boolean;
 }): Promise<AsyncDatasetBuildStatus> {
   return apiFetch<AsyncDatasetBuildStatus>('/dataset/build-async', {
     method: 'POST',
@@ -164,9 +168,12 @@ export async function fetchTrainingRunDetail(runName: string): Promise<TrainingR
 export async function startTrainingRun(params: {
   run_name: string;
   snapshot_name: string;
-  preset: 'mini' | 'small' | 'medium';
+  preset: 'mini' | 'small' | 'medium' | 'large' | 'xl';
   context_len: number;
   batch_size: number;
+  grad_accum_steps?: number;
+  pack_sequences?: boolean;
+  curated_boost?: number;
   max_steps: number;
   learning_rate: number;
   transpose_range: number;
@@ -203,8 +210,23 @@ export async function fetchGenerateOptions(): Promise<GenerateOptionsResponse> {
   return apiFetch<GenerateOptionsResponse>('/generate/options', { cache: 'no-store' });
 }
 
+export async function uploadSeedMidi(
+  filename: string,
+  contentBase64: string
+): Promise<UploadedSeedMidiInfo> {
+  return apiFetch<UploadedSeedMidiInfo>('/generate/upload-seed', {
+    method: 'POST',
+    body: JSON.stringify({
+      filename,
+      content_base64: contentBase64,
+    }),
+  });
+}
+
 export async function generateMidiFromModel(params: {
   checkpoint_path: string;
+  type_token?: string | null;
+  tier_token?: string | null;
   genre_token: string;
   mood_tokens: string[];
   key_token: string;
@@ -213,7 +235,7 @@ export async function generateMidiFromModel(params: {
   section_token: string | null;
   voice_focus?: string | null;
   allowed_voices?: string[] | null;
-  play_mode?: 'poly' | 'mono';
+  play_mode?: GeneratorPlayMode;
   min_pitch?: number;
   max_pitch?: number;
   scale_lock?: boolean;

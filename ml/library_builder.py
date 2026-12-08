@@ -1,8 +1,8 @@
-"""Multi-Core Dataset-Builder mit Transpositions-Deduplizierung & Live-Fortschritt.
+"""Multi-Core Dataset-Builder v2 mit automatischem Kit-Merging, REMI+ v2 & Transpositions-Deduplizierung.
 
 Schafft sowohl kleine kuratierte Ordner (47 OWN-COMPOSITIONS mit `.txt`) als auch
-riesige Library-Sammlungen (38.252+ LIBRARY-MIDI ohne `.txt`) in Sekunden bis unter 1 Minute
-auf allen CPU-Kernen — und schreibt exakt dasselbe `.npy` + `manifest.json`-Snapshot-Format.
+riesige Library-Sammlungen (100.000+ LIBRARY-MIDI inkl. SymphonyNet & Kits) vollautomatisch
+auf allen CPU-Kernen — inkl. automatischem Zusammenführen zusammengehöriger Kit-Stems!
 """
 
 from __future__ import annotations
@@ -25,10 +25,12 @@ import numpy as np
 
 from .config import ML_DIR, REPO_ROOT
 from .dataset_builder import sanitize_snapshot_name
+from .kit_merger import MergedKitSpec, plan_kit_merges, tokenize_merged_kit
 from .library_analyzer import (
     compute_music_fingerprints,
     compute_phrase_group_id,
     infer_genre_from_path,
+    should_skip_directory,
 )
 from .tokenizer import (
     CANONICAL_VOICES,
@@ -36,6 +38,7 @@ from .tokenizer import (
     ID_TO_TOKEN,
     STEPS_PER_BEAT,
     TOKEN_TO_ID,
+    TOKENIZER_VERSION,
     VOCAB_SIZE,
     load_sidecar_yaml,
     tokenize_midi_file,
@@ -84,15 +87,23 @@ def _extract_fingerprint_events_from_tokens(tokens: list[str]) -> list[tuple[int
     return events
 
 
+def _collect_observed_header_and_section_tokens(tok_song_tokens: list[str], header_tokens: list[str]) -> list[str]:
+    seen = set(header_tokens)
+    for t in tok_song_tokens:
+        if t.startswith("SECTION_"):
+            seen.add(t)
+    return sorted(seen)
+
+
 def _process_midi_chunk(
-    chunk: list[tuple[str, str | None, str, str, int, bool]],
+    chunk: list[tuple[str, str | None, str, str, int, int, bool]],
 ) -> list[dict[str, Any]]:
     """Top-Level Worker-Funktion für Windows ProcessPoolExecutor (muss picklebar sein!).
 
-    Jedes Element in `chunk`: (abs_midi, abs_txt_or_none, rel_midi, scope, min_notes, require_txt)
+    Jedes Element in `chunk`: (abs_midi, abs_txt_or_none, rel_midi, scope, min_notes, min_bars, require_txt)
     """
     results: list[dict[str, Any]] = []
-    for abs_midi, abs_txt, rel_midi, scope, min_notes, require_txt in chunk:
+    for abs_midi, abs_txt, rel_midi, scope, min_notes, min_bars, require_txt in chunk:
         midi_path = Path(abs_midi)
         txt_path = Path(abs_txt) if abs_txt else None
         has_txt = bool(txt_path and txt_path.exists())
@@ -125,7 +136,11 @@ def _process_midi_chunk(
             results.append({"status": "error"})
             continue
 
-        if tok_song.total_notes < min_notes or tok_song.total_bars < 1 or len(tok_song.token_ids) < 12:
+        if (
+            tok_song.total_notes < min_notes
+            or tok_song.total_bars < min_bars
+            or len(tok_song.token_ids) < 16
+        ):
             results.append({"status": "short"})
             continue
 
@@ -147,10 +162,13 @@ def _process_midi_chunk(
         results.append(
             {
                 "status": "ok",
+                "is_merged_kit": False,
                 "group_id": group_id,
                 "title": str(meta.get("titel") or midi_path.stem) if has_txt else midi_path.stem,
                 "relative_midi_path": rel_midi,
-                "genre": genre or "Orchestral",
+                "genre": genre or "Other",
+                "type_token": tok_song.type_token,
+                "tier_token": tok_song.tier_token,
                 "rating": rating,
                 "origin": origin,
                 "key_token": key_tok,
@@ -162,6 +180,67 @@ def _process_midi_chunk(
                 "note_count": tok_song.total_notes,
                 "header_ids": header_ids,
                 "bar_offsets": tok_song.bar_offsets,
+                "observed_special": _collect_observed_header_and_section_tokens(
+                    tok_song.body_tokens, tok_song.header_tokens
+                ),
+            }
+        )
+    return results
+
+
+def _process_merged_kit_chunk(
+    chunk: list[tuple[MergedKitSpec, int, int]],
+) -> list[dict[str, Any]]:
+    """Worker-Funktion für automatisches Kit-Merging + Tokenisierung."""
+    results: list[dict[str, Any]] = []
+    for spec, min_notes, min_bars in chunk:
+        try:
+            tok_song = tokenize_merged_kit(spec)
+        except Exception:
+            results.append({"status": "error"})
+            continue
+
+        if (
+            tok_song.total_notes < min_notes
+            or tok_song.total_bars < min_bars
+            or len(tok_song.token_ids) < 16
+        ):
+            results.append({"status": "short"})
+            continue
+
+        fp_events = _extract_fingerprint_events_from_tokens(tok_song.all_tokens)
+        exact_h, transp_h = compute_music_fingerprints(fp_events)
+
+        genre = infer_genre_from_path(spec.relative_kit_path)
+        header_ids = [TOKEN_TO_ID.get(t, TOKEN_TO_ID["UNK"]) for t in tok_song.header_tokens]
+        key_tok = next((t for t in tok_song.header_tokens if t.startswith("KEY_")), "KEY_UNKNOWN")
+        token_bytes = np.array(tok_song.token_ids, dtype=np.uint16).tobytes()
+
+        results.append(
+            {
+                "status": "ok",
+                "is_merged_kit": True,
+                "stem_count": len(spec.stems),
+                "group_id": spec.kit_id,
+                "title": f"[KIT] {spec.title}",
+                "relative_midi_path": spec.relative_kit_path,
+                "genre": genre or "Cinematic",
+                "type_token": tok_song.type_token,
+                "tier_token": tok_song.tier_token,
+                "rating": None,
+                "origin": "kit_merged",
+                "key_token": key_tok,
+                "exact_hash": exact_h,
+                "transp_hash": transp_h,
+                "token_bytes": token_bytes,
+                "token_count": len(tok_song.token_ids),
+                "bar_count": tok_song.total_bars,
+                "note_count": tok_song.total_notes,
+                "header_ids": header_ids,
+                "bar_offsets": tok_song.bar_offsets,
+                "observed_special": _collect_observed_header_and_section_tokens(
+                    tok_song.body_tokens, tok_song.header_tokens
+                ),
             }
         )
     return results
@@ -177,12 +256,14 @@ def build_snapshot_multicore(
     seed: int = 42,
     require_txt: bool = False,
     dedupe_mode: str = "transposition",  # transposition | exact | none
-    min_notes: int = 8,
+    min_notes: int = 16,
+    min_bars: int = 2,
+    merge_kits: bool = True,
     max_workers: int | None = None,
     progress_cb: Any = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Multi-Core Snapshot-Builder für sowohl kleine als auch 38.000+ Library-Ordner."""
+    """Multi-Core Snapshot-Builder v2 mit automatischem Kit-Merging & Beschreibungs-Tokens."""
     t0 = time.time()
     clean_name = sanitize_snapshot_name(snapshot_name)
     root = Path(raw_dir)
@@ -190,13 +271,13 @@ def build_snapshot_multicore(
         raise FileNotFoundError(f"Ordner nicht gefunden: {root}")
 
     if progress_cb:
-        progress_cb({"stage": "scanning", "message": "Sammle MIDI-Dateien…"})
+        progress_cb({"stage": "scanning", "message": "Sammle MIDI-Dateien & erkenne Construction Kits…"})
 
     midi_files: dict[tuple[str, str], str] = {}
     txt_files: dict[tuple[str, str], str] = {}
     root_str = str(root)
     for dirpath, dirnames, filenames in os.walk(root_str):
-        dirnames[:] = [d for d in dirnames if not d.startswith("_") and not d.startswith(".")]
+        dirnames[:] = [d for d in dirnames if not should_skip_directory(d)]
         for fname in filenames:
             low = fname.lower()
             if low.endswith(".mid") or low.endswith(".midi"):
@@ -207,28 +288,52 @@ def build_snapshot_multicore(
 
     root_prefix = root_str.rstrip("\\/") + os.sep
     prefix_len = len(root_prefix)
-    all_tasks: list[tuple[str, str | None, str, str, int, bool]] = []
+    discovered_files: list[tuple[str, str | None, str]] = []
     for k, mp_str in sorted(midi_files.items(), key=lambda kv: kv[1].lower()):
         tp_str = txt_files.get(k)
         rel_native = mp_str[prefix_len:] if mp_str.startswith(root_prefix) else os.path.relpath(mp_str, root_str)
         rel = rel_native.replace("\\", "/")
-        all_tasks.append((mp_str, tp_str, rel, scope, max(1, int(min_notes)), bool(require_txt)))
+        discovered_files.append((mp_str, tp_str, rel))
 
-    total_files = len(all_tasks)
-    if total_files == 0:
+    source_files_scanned = len(discovered_files)
+    if source_files_scanned == 0:
         raise ValueError(f"Keine .mid-Dateien gefunden unter: {root}")
 
+    # Automatisches Kit-Merging planen (falls aktiviert und nicht `require_txt`)
+    kit_plan_stats = {
+        "kit_arrangements_planned": 0,
+        "kit_stems_merged": 0,
+        "kit_masters_kept": 0,
+        "kit_slices_skipped": 0,
+    }
+    merged_kit_specs: list[MergedKitSpec] = []
+    if merge_kits and not require_txt:
+        standalone_files, merged_kit_specs, kit_plan_stats = plan_kit_merges(discovered_files)
+    else:
+        standalone_files = discovered_files
+
+    eff_min_notes = max(1, int(min_notes))
+    eff_min_bars = max(1, int(min_bars))
+
+    all_tasks: list[tuple[str, str | None, str, str, int, int, bool]] = [
+        (mp_str, tp_str, rel, scope, eff_min_notes, eff_min_bars, bool(require_txt))
+        for mp_str, tp_str, rel in standalone_files
+    ]
+    kit_tasks: list[tuple[MergedKitSpec, int, int]] = [
+        (spec, eff_min_notes, eff_min_bars) for spec in merged_kit_specs
+    ]
+
+    total_work_units = len(all_tasks) + len(kit_tasks)
     cpu_cnt = os.cpu_count() or 4
     workers = max_workers if max_workers is not None else min(12, max(1, cpu_cnt - 2))
-    # Bei kleinen Ordnern (< 120 Dateien) kein Prozess-Start-Overhead nötig
-    use_pool = total_files >= 120 and workers > 1
-    chunk_size = 160 if use_pool else total_files
-    chunks = [all_tasks[i : i + chunk_size] for i in range(0, total_files, chunk_size)]
+    use_pool = total_work_units >= 120 and workers > 1
 
     processed = 0
     kept_items: list[dict[str, Any]] = []
+    merged_kits_kept = 0
     seen_exact: set[str] = set()
     seen_transp: set[str] = set()
+    observed_header_tokens: set[str] = set()
 
     skipped_exact = 0
     skipped_transp = 0
@@ -236,9 +341,11 @@ def build_snapshot_multicore(
     skipped_filtered = 0
     skipped_errors = 0
     genre_kept: Counter[str] = Counter()
+    type_kept: Counter[str] = Counter()
+    tier_kept: Counter[str] = Counter()
 
     def _consume_batch(batch_res: list[dict[str, Any]]) -> None:
-        nonlocal processed, skipped_exact, skipped_transp, skipped_short, skipped_filtered, skipped_errors
+        nonlocal processed, merged_kits_kept, skipped_exact, skipped_transp, skipped_short, skipped_filtered, skipped_errors
         for item in batch_res:
             processed += 1
             st = item["status"]
@@ -267,19 +374,26 @@ def build_snapshot_multicore(
                     continue
                 seen_transp.add(tr_h)
 
+            if item.get("is_merged_kit"):
+                merged_kits_kept += 1
             genre_kept[item["genre"]] += 1
+            type_kept[item["type_token"]] += 1
+            tier_kept[item["tier_token"]] += 1
+            observed_header_tokens.update(item.get("observed_special") or [])
             kept_items.append(item)
 
         if progress_cb:
             elapsed = time.time() - t0
             rate = processed / max(0.05, elapsed)
-            eta = (total_files - processed) / max(0.1, rate)
+            eta = (total_work_units - processed) / max(0.1, rate)
+            kit_hint = f" · {merged_kits_kept} Kits gemerged" if merged_kits_kept > 0 else ""
             progress_cb(
                 {
                     "stage": "tokenizing",
                     "processed": processed,
-                    "total_files": total_files,
+                    "total_files": total_work_units,
                     "kept_songs": len(kept_items),
+                    "merged_kits_count": merged_kits_kept,
                     "skipped_exact_dupes": skipped_exact,
                     "skipped_transp_dupes": skipped_transp,
                     "skipped_short": skipped_short,
@@ -288,32 +402,53 @@ def build_snapshot_multicore(
                     "elapsed_sec": round(elapsed, 1),
                     "eta_sec": round(eta, 1),
                     "files_per_sec": round(rate, 1),
-                    "message": f"Verarbeite & dedupliziere ({processed:,} / {total_files:,})…",
+                    "message": f"Verarbeite & dedupliziere ({processed:,} / {total_work_units:,}{kit_hint})…",
                 }
             )
 
-    if use_pool:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            for batch_res in pool.map(_process_midi_chunk, chunks):
+    # 1. Zuerst alle geplanten Kits mergen & tokenisieren (so erscheinen sie sofort in der Live-Anzeige!)
+    if kit_tasks:
+        kit_chunk_size = 16 if use_pool else len(kit_tasks)
+        kit_chunks = [kit_tasks[i : i + kit_chunk_size] for i in range(0, len(kit_tasks), kit_chunk_size)]
+        if use_pool and len(kit_chunks) > 1:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for batch_res in pool.map(_process_merged_kit_chunk, kit_chunks):
+                    if cancel_event and cancel_event.is_set():
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise RuntimeError("Dataset-Bau vom Benutzer abgebrochen.")
+                    _consume_batch(batch_res)
+        else:
+            for kc in kit_chunks:
                 if cancel_event and cancel_event.is_set():
-                    pool.shutdown(wait=False, cancel_futures=True)
                     raise RuntimeError("Dataset-Bau vom Benutzer abgebrochen.")
-                _consume_batch(batch_res)
-    else:
-        for ch in chunks:
-            if cancel_event and cancel_event.is_set():
-                raise RuntimeError("Dataset-Bau vom Benutzer abgebrochen.")
-            _consume_batch(_process_midi_chunk(ch))
+                _consume_batch(_process_merged_kit_chunk(kc))
+
+    # 2. Danach alle regulären / standalone Dateien verarbeiten
+    if all_tasks:
+        chunk_size = 160 if use_pool else len(all_tasks)
+        chunks = [all_tasks[i : i + chunk_size] for i in range(0, len(all_tasks), chunk_size)]
+        if use_pool:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for batch_res in pool.map(_process_midi_chunk, chunks):
+                    if cancel_event and cancel_event.is_set():
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise RuntimeError("Dataset-Bau vom Benutzer abgebrochen.")
+                    _consume_batch(batch_res)
+        else:
+            for ch in chunks:
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("Dataset-Bau vom Benutzer abgebrochen.")
+                _consume_batch(_process_midi_chunk(ch))
 
     if len(kept_items) == 0:
         raise ValueError(
-            "Nach Filterung blieben 0 Songs übrig. Prüfe Mindest-Noten-Filter oder „Nur mit .txt“."
+            "Nach Filterung blieben 0 Songs übrig. Prüfe Mindest-Noten/-Takte oder „Nur mit .txt“."
         )
 
     if progress_cb:
         progress_cb({"stage": "saving", "message": f"Schreibe Snapshot „{clean_name}“ auf Festplatte…"})
 
-    # Leak-freier Train/Val-Split nach Phrasen-Gruppe (`group_id`)
+    # Leak-freier Train/Val-Split nach Phrasen-/Kit-Gruppe (`group_id`)
     group_ids = sorted({item["group_id"] for item in kept_items})
     rng = random.Random(seed)
     rng.shuffle(group_ids)
@@ -365,6 +500,8 @@ def build_snapshot_multicore(
                 "title": item["title"],
                 "relative_midi_path": item["relative_midi_path"],
                 "genre": item["genre"],
+                "type_token": item["type_token"],
+                "tier_token": item["tier_token"],
                 "rating": item["rating"],
                 "origin": item["origin"],
                 "key_token": item["key_token"],
@@ -385,6 +522,8 @@ def build_snapshot_multicore(
                     "title": item["title"],
                     "relative_midi_path": item["relative_midi_path"],
                     "genre": item["genre"],
+                    "type_token": item["type_token"],
+                    "tier_token": item["tier_token"],
                     "split": split_name,
                     "token_count": tok_cnt,
                     "bar_count": item["bar_count"],
@@ -404,11 +543,12 @@ def build_snapshot_multicore(
     (out_dir / "val_index.json").write_text(json.dumps(val_index, ensure_ascii=False), encoding="utf-8")
 
     vocab_payload = {
-        "tokenizer_version": "remi_plus_v1",
+        "tokenizer_version": TOKENIZER_VERSION,
         "vocab_size": VOCAB_SIZE,
         "steps_per_beat": STEPS_PER_BEAT,
         "duration_steps": DURATION_STEPS,
         "canonical_voices": CANONICAL_VOICES,
+        "observed_header_tokens": sorted(observed_header_tokens),
         "token_to_id": TOKEN_TO_ID,
         "id_to_token": {str(k): v for k, v in ID_TO_TOKEN.items()},
     }
@@ -421,7 +561,7 @@ def build_snapshot_multicore(
     manifest = {
         "name": clean_name,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "tokenizer_version": "remi_plus_v1",
+        "tokenizer_version": TOKENIZER_VERSION,
         "vocab_size": VOCAB_SIZE,
         "raw_dir": str(raw_dir),
         "output_dir": str(out_dir),
@@ -431,10 +571,12 @@ def build_snapshot_multicore(
             "seed": seed,
             "require_txt": require_txt,
             "dedupe_mode": dedupe_mode,
-            "min_notes": min_notes,
+            "min_notes": eff_min_notes,
+            "min_bars": eff_min_bars,
+            "merge_kits": bool(merge_kits),
         },
         "stats": {
-            "source_files_scanned": total_files,
+            "source_files_scanned": source_files_scanned,
             "total_songs": len(kept_items),
             "train_songs": len(train_index),
             "val_songs": len(val_index),
@@ -444,13 +586,20 @@ def build_snapshot_multicore(
             "total_notes": total_notes,
             "total_bars": total_bars,
             "avg_tokens_per_song": round(total_tokens / max(1, len(kept_items))),
+            "avg_tokens_per_bar": round(total_tokens / max(1, total_bars), 1),
             "disk_size_bytes": total_size_bytes,
             "build_time_sec": elapsed_total,
+            "merged_kits_count": merged_kits_kept,
+            "kit_stems_merged": kit_plan_stats["kit_stems_merged"],
+            "kit_masters_kept": kit_plan_stats["kit_masters_kept"],
+            "kit_slices_skipped": kit_plan_stats["kit_slices_skipped"],
             "skipped_exact_dupes": skipped_exact,
             "skipped_transp_dupes": skipped_transp,
             "skipped_short": skipped_short,
             "skipped_errors": skipped_errors,
-            "genre_counts": dict(genre_kept.most_common(12)),
+            "genre_counts": dict(genre_kept.most_common(14)),
+            "type_counts": dict(type_kept.most_common(10)),
+            "tier_counts": dict(tier_kept.most_common(4)),
         },
         "songs": song_reports_sample,
     }
@@ -477,7 +626,6 @@ def _atomic_write_json(
             except PermissionError as exc:
                 last_err = exc
                 time.sleep(0.02 + min(0.08, attempt * 0.01))
-        # Fallback unter Windows: direkt überschreiben, falls Handle kurz gesperrt war
         for attempt in range(5):
             try:
                 path.write_text(text, encoding="utf-8")
@@ -501,11 +649,7 @@ def _atomic_write_json(
 
 
 class AsyncDatasetBuildManager:
-    """Verwaltet genau einen laufenden Multi-Core Dataset-Build als sauberen Subprozess.
-
-    Vorteil unter Windows: Die 10-12 ProcessPoolExecutor-Worker starten blitzschnell ohne
-    uvicorn/PyTorch-Ballast, und Speicher wird nach dem Bau zu 100 % freigegeben.
-    """
+    """Verwaltet genau einen laufenden Multi-Core Dataset-Build als sauberen Subprozess."""
 
     def __init__(self) -> None:
         self._proc: subprocess.Popen[str] | None = None
@@ -525,6 +669,7 @@ class AsyncDatasetBuildManager:
             "processed": 0,
             "total_files": 0,
             "kept_songs": 0,
+            "merged_kits_count": 0,
             "skipped_exact_dupes": 0,
             "skipped_transp_dupes": 0,
             "skipped_short": 0,
@@ -576,7 +721,9 @@ class AsyncDatasetBuildManager:
             "seed": int(kwargs.get("seed", 42)),
             "require_txt": bool(kwargs.get("require_txt", False)),
             "dedupe_mode": str(kwargs.get("dedupe_mode", "transposition")),
-            "min_notes": int(kwargs.get("min_notes", 8)),
+            "min_notes": int(kwargs.get("min_notes", 16)),
+            "min_bars": int(kwargs.get("min_bars", 2)),
+            "merge_kits": bool(kwargs.get("merge_kits", True)),
         }
         _atomic_write_json(self._job_file, job_payload)
 
@@ -587,6 +734,7 @@ class AsyncDatasetBuildManager:
             "processed": 0,
             "total_files": 0,
             "kept_songs": 0,
+            "merged_kits_count": 0,
             "skipped_exact_dupes": 0,
             "skipped_transp_dupes": 0,
             "skipped_short": 0,
@@ -595,7 +743,7 @@ class AsyncDatasetBuildManager:
             "elapsed_sec": 0.0,
             "eta_sec": None,
             "files_per_sec": 0.0,
-            "message": "Starte Multi-Core Dataset-Build…",
+            "message": "Starte Multi-Core Dataset-Build v2…",
             "error": None,
             "result": None,
         }
@@ -645,6 +793,7 @@ def _run_cli_job(job_file: Path, status_file: Path, cancel_file: Path) -> None:
         "processed": 0,
         "total_files": 0,
         "kept_songs": 0,
+        "merged_kits_count": 0,
         "skipped_exact_dupes": 0,
         "skipped_transp_dupes": 0,
         "skipped_short": 0,
@@ -653,7 +802,7 @@ def _run_cli_job(job_file: Path, status_file: Path, cancel_file: Path) -> None:
         "elapsed_sec": 0.0,
         "eta_sec": None,
         "files_per_sec": 0.0,
-        "message": "Starte Multi-Core Dataset-Build…",
+        "message": "Starte Multi-Core Dataset-Build v2…",
         "error": None,
         "result": None,
     }
@@ -671,7 +820,6 @@ def _run_cli_job(job_file: Path, status_file: Path, cancel_file: Path) -> None:
         if stage_changed or (now - last_write_ts) >= 0.35:
             last_write_ts = now
             last_stage = state.get("stage")
-            # Status-Fortschritt darf den Build unter Windows niemals abbrechen
             _atomic_write_json(status_file, state, best_effort=True)
 
     try:
@@ -704,7 +852,7 @@ def _run_cli_job(job_file: Path, status_file: Path, cancel_file: Path) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Multi-Core MIDI Dataset Builder")
+    parser = argparse.ArgumentParser(description="Multi-Core MIDI Dataset Builder v2")
     parser.add_argument("--job-file", required=True)
     parser.add_argument("--status-file", required=True)
     parser.add_argument("--cancel-file", required=True)

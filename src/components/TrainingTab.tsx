@@ -282,11 +282,13 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
 
   // Form State (bewusst schlank & verständlich)
   const [selectedSnapshot, setSelectedSnapshot] = useState<string>('');
-  const [runName, setRunName] = useState<string>('mmx_mini_run1');
-  const [preset, setPreset] = useState<'mini' | 'small' | 'medium'>('mini');
-  const [maxSteps, setMaxSteps] = useState<number>(1500);
-  const [contextLen, setContextLen] = useState<number>(1024);
-  const [batchSize, setBatchSize] = useState<number>(16);
+  const [runName, setRunName] = useState<string>('mmx_large_run1');
+  const [preset, setPreset] = useState<'mini' | 'small' | 'medium' | 'large' | 'xl'>('large');
+  const [maxSteps, setMaxSteps] = useState<number>(20000);
+  const [contextLen, setContextLen] = useState<number>(4096);
+  const [batchSize, setBatchSize] = useState<number>(8);
+  const [gradAccumSteps, setGradAccumSteps] = useState<number>(4);
+  const [packSequences, setPackSequences] = useState<boolean>(true);
   const [learningRate, setLearningRate] = useState<string>('0.0003');
   const [transposeRange, setTransposeRange] = useState<number>(5);
 
@@ -360,7 +362,14 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
         void loadRunDetail(runsList[0].run_name);
       }
       if (snaps.length > 0) {
-        setRunName(suggestNextRunName(snaps[0].name, 'mini', runsList));
+        const isLargeSnap = (snaps[0].stats.train_tokens ?? 0) > 10_000_000;
+        const initPreset = isLargeSnap ? 'large' : 'mini';
+        setPreset(initPreset);
+        setContextLen(isLargeSnap ? 4096 : 1024);
+        setBatchSize(isLargeSnap ? 8 : 16);
+        setGradAccumSteps(isLargeSnap ? 4 : 1);
+        setMaxSteps(isLargeSnap ? 20000 : 1500);
+        setRunName(suggestNextRunName(snaps[0].name, initPreset, runsList));
       }
     } catch {
       setHealth(null);
@@ -454,6 +463,17 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
     return list;
   }, [runs]);
 
+  const selectedResumeCkpt = useMemo(
+    () =>
+      resumeOpen && resumeCheckpoint
+        ? allCheckpoints.find((ck) => ck.path === resumeCheckpoint) ?? null
+        : null,
+    [resumeOpen, resumeCheckpoint, allCheckpoints]
+  );
+
+  const isTrueResume = Boolean(selectedResumeCkpt && resumeMode === 'resume');
+  const resumeCurrentStep = isTrueResume ? selectedResumeCkpt?.step ?? 0 : 0;
+
   const selectedSnapshotObj = useMemo(
     () => snapshots.find((s) => s.name === selectedSnapshot) ?? null,
     [snapshots, selectedSnapshot]
@@ -471,6 +491,15 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
       return;
     }
 
+    if (isTrueResume && maxSteps <= resumeCurrentStep) {
+      setActionError(
+        `Der Ziel-Step (${formatNumberDe(maxSteps)}) muss größer als der aktuelle Step (${formatNumberDe(
+          resumeCurrentStep
+        )}) sein.`
+      );
+      return;
+    }
+
     setSubmitting(true);
     setActionError(null);
     setActionMessage(null);
@@ -481,11 +510,13 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
         preset,
         context_len: contextLen,
         batch_size: batchSize,
+        grad_accum_steps: gradAccumSteps,
+        pack_sequences: packSequences,
         max_steps: maxSteps,
         learning_rate: lrNum,
         transpose_range: transposeRange,
-        eval_every: maxSteps <= 300 ? 25 : 50,
-        save_every: maxSteps <= 500 ? 100 : 250,
+        eval_every: maxSteps <= 500 ? 25 : maxSteps <= 5000 ? 50 : 100,
+        save_every: maxSteps <= 500 ? 100 : maxSteps <= 5000 ? 250 : 500,
         resume_checkpoint: resumeOpen && resumeCheckpoint ? resumeCheckpoint : null,
         resume_mode: resumeMode,
       });
@@ -524,14 +555,37 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
     if (snapshots.some((s) => s.name === run.config.snapshot_name)) {
       setSelectedSnapshot(run.config.snapshot_name);
     }
-    if (run.config.preset === 'mini' || run.config.preset === 'small' || run.config.preset === 'medium') {
+    if (
+      run.config.preset === 'mini' ||
+      run.config.preset === 'small' ||
+      run.config.preset === 'medium' ||
+      run.config.preset === 'large' ||
+      run.config.preset === 'xl'
+    ) {
       setPreset(run.config.preset);
     }
     setContextLen(run.config.context_len);
+    setBatchSize(run.config.batch_size);
+    setGradAccumSteps(run.config.grad_accum_steps ?? 1);
+    setPackSequences(run.config.pack_sequences ?? true);
+    if (run.config.learning_rate) {
+      setLearningRate(String(run.config.learning_rate));
+    }
     const curStep = run.status.step ?? 0;
-    setMaxSteps(curStep + 1000);
+    const prevTarget = run.status.total_steps ?? run.config.max_steps ?? 0;
+    // Wenn das Training vorzeitig gestoppt wurde, das ursprüngliche große Gesamtziel behalten
+    // (damit die Lernrate nicht zu früh abgebremst wird!)
+    const nextTarget =
+      prevTarget > curStep + 500
+        ? prevTarget
+        : curStep + (curStep >= 5000 ? 10000 : curStep >= 2000 ? 5000 : 2000);
+    setMaxSteps(nextTarget);
     setActionMessage(
-      `Weitertrainieren für „${run.run_name}“ vorbereitet (Step ${curStep} → ${curStep + 1000}).`
+      `Weitertrainieren für „${run.run_name}“ vorbereitet (aktuell Step ${formatNumberDe(
+        curStep
+      )} → Ziel-Step ${formatNumberDe(nextTarget)}, +${formatNumberDe(
+        nextTarget - curStep
+      )} zusätzliche Steps).`
     );
   };
 
@@ -748,12 +802,14 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
               {/* 3. Model Preset */}
               <div className="space-y-1.5">
                 <span className="font-medium text-[#d4dce7] block">3. Modellgröße</span>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-1.5">
                   {(
                     [
-                      { id: 'mini', title: 'Mini', params: '~5M', sub: 'Ideal jetzt' },
-                      { id: 'small', title: 'Small', params: '~14M', sub: 'Ab ~200 Songs' },
-                      { id: 'medium', title: 'Medium', params: '~39M', sub: 'Für Library' },
+                      { id: 'mini', title: 'Mini', params: '~5M', sub: 'Test / ~50 Songs' },
+                      { id: 'small', title: 'Small', params: '~15M', sub: 'Ab ~200 Songs' },
+                      { id: 'medium', title: 'Medium', params: '~39M', sub: 'Schnelle Basis' },
+                      { id: 'large', title: 'Large', params: '~114M', sub: 'Empf. Library' },
+                      { id: 'xl', title: 'XL', params: '~254M', sub: 'Max 5090 (Multi-Tag)' },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -763,6 +819,19 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                       onClick={() => {
                         setPreset(opt.id);
                         setRunName(suggestNextRunName(selectedSnapshot, opt.id, runs));
+                        if (opt.id === 'xl') {
+                          setBatchSize(4);
+                          setGradAccumSteps(8);
+                          setLearningRate('0.0002');
+                        } else if (opt.id === 'large') {
+                          setBatchSize(8);
+                          setGradAccumSteps(4);
+                          setLearningRate('0.0003');
+                        } else if (opt.id === 'medium') {
+                          setBatchSize(16);
+                          setGradAccumSteps(2);
+                          setLearningRate('0.0003');
+                        }
                       }}
                       className={`p-2 rounded border text-left transition-colors disabled:opacity-50 ${
                         preset === opt.id
@@ -770,33 +839,37 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                           : 'bg-[#13171d] border-[#2a323e] text-[#98a3b3] hover:border-[#3b4758]'
                       }`}
                     >
-                      <div className="font-semibold flex items-center justify-between">
+                      <div className="font-semibold flex items-center justify-between gap-1">
                         <span>{opt.title}</span>
-                        <span className="font-mono text-[10.5px] text-[#7cc4f0]">{opt.params}</span>
+                        <span className="font-mono text-[10px] text-[#7cc4f0]">{opt.params}</span>
                       </div>
-                      <div className="text-[10px] text-[#7f8a9a] mt-0.5">{opt.sub}</div>
+                      <div className="text-[9.5px] text-[#7f8a9a] mt-0.5 truncate">{opt.sub}</div>
                     </button>
                   ))}
                 </div>
                 <p className="text-[10.5px] text-[#7d8898]">
-                  Bei ~47 Songs lernt <strong>Mini</strong> am saubersten und läuft auf deiner 5090
-                  in ~1–2 Minuten durch.
+                  Für SymphonyNet + Library auf deiner RTX 5090 ist <strong>Large (~114M)</strong>{' '}
+                  mit <strong>Auto-Gradient-Checkpointing</strong> der ideale Sweet-Spot (für reine
+                  47-Song-Tests reicht Mini).
                 </p>
               </div>
 
               {/* 4. Core Hyperparameters */}
               <div className="space-y-1.5">
-                <span className="font-medium text-[#d4dce7] block">4. Basis-Parameter</span>
+                <span className="font-medium text-[#d4dce7] block">4. Basis-Parameter &amp; Effizienz</span>
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="space-y-1 block">
-                    <span className="text-[11px] text-[#9aa5b5]" title="Anzahl der Lernschritte">
-                      Steps (Lernschritte)
+                    <span
+                      className="text-[11px] text-[#9aa5b5]"
+                      title="Gesamt-Ziel-Step (nicht zusätzliche Steps). Du kannst das echte Endziel stehen lassen und jederzeit sauber stoppen."
+                    >
+                      {isTrueResume ? 'Ziel-Step (Gesamt)' : 'Steps (Gesamt-Ziel)'}
                     </span>
                     <input
                       type="number"
                       min={20}
-                      max={200000}
-                      step={50}
+                      max={500000}
+                      step={500}
                       disabled={isRunning}
                       value={maxSteps}
                       onChange={(e) => setMaxSteps(Math.max(20, Number(e.target.value) || 500))}
@@ -827,9 +900,9 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                   <label className="space-y-1 block">
                     <span
                       className="text-[11px] text-[#9aa5b5]"
-                      title="Beispiele pro Lernschritt parallel auf der GPU"
+                      title="Mikro-Batch pro GPU-Durchlauf"
                     >
-                      Batch Size
+                      Micro-Batch Size
                     </span>
                     <input
                       type="number"
@@ -845,9 +918,30 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                   <label className="space-y-1 block">
                     <span
                       className="text-[11px] text-[#9aa5b5]"
-                      title="Wie groß jeder Lernschritt ist (wie beim LoRA-Training)"
+                      title="Sammelt mehrere Mikro-Batches für eine große, ruhige effektive Batch-Size"
                     >
-                      Learning Rate
+                      Grad Accumulation
+                    </span>
+                    <select
+                      disabled={isRunning}
+                      value={gradAccumSteps}
+                      onChange={(e) => setGradAccumSteps(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#12151a] border border-[#2f3744] font-mono text-[#e5ecf5] focus:outline-none focus:border-[#4ea1d3] disabled:opacity-50"
+                    >
+                      <option value={1}>1× (Batch {batchSize})</option>
+                      <option value={2}>2× (Eff. Batch {batchSize * 2})</option>
+                      <option value={4}>4× (Eff. Batch {batchSize * 4})</option>
+                      <option value={8}>8× (Eff. Batch {batchSize * 8})</option>
+                      <option value={16}>16× (Eff. Batch {batchSize * 16})</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 block col-span-2">
+                    <span
+                      className="text-[11px] text-[#9aa5b5]"
+                      title="From-Scratch: 0.0003 (Large/Medium) bzw. 0.0002 (XL); Fine-Tune: 0.00003"
+                    >
+                      Learning Rate (From-Scratch empfohlen: 0.0003 · Fine-Tune: 0.00003)
                     </span>
                     <input
                       type="text"
@@ -857,6 +951,72 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                       className="w-full px-2.5 py-1.5 rounded bg-[#12151a] border border-[#2f3744] font-mono text-[#e5ecf5] focus:outline-none focus:border-[#4ea1d3] disabled:opacity-50"
                     />
                   </label>
+                </div>
+
+                {/* Sequence Packing & Live Epoch Estimate */}
+                <div className="p-2.5 rounded-lg bg-[#14181f] border border-[#272f3b] space-y-1.5">
+                  <label className="flex items-start gap-2 cursor-pointer text-[#d7e2f0]">
+                    <input
+                      type="checkbox"
+                      disabled={isRunning}
+                      checked={packSequences}
+                      onChange={(e) => setPackSequences(e.target.checked)}
+                      className="accent-[#5eb1e6] mt-0.5"
+                    />
+                    <span className="text-[11px]">
+                      <strong>Sequence Packing aktivieren</strong>{' '}
+                      <span className="text-[#8191a6]">
+                        (füllt {contextLen}er-Fenster mit mehreren kurzen Loops/Phrasen statt leerem PAD)
+                      </span>
+                    </span>
+                  </label>
+                  {selectedSnapshotObj && (
+                    <div className="text-[10.5px] font-mono text-[#8ec8f2] pt-0.5">
+                      Effektiv: {formatNumberDe(batchSize * gradAccumSteps * contextLen)} Tokens/Step ·{' '}
+                      <strong>
+                        ~{(
+                          (maxSteps * batchSize * gradAccumSteps * contextLen) /
+                          Math.max(1, selectedSnapshotObj.stats.train_tokens)
+                        ).toFixed(2)}{' '}
+                        Epochen
+                      </strong>{' '}
+                      bei {formatNumberDe(maxSteps)} Steps
+                    </div>
+                  )}
+                  {isTrueResume && (
+                    <div
+                      className={`text-[10.5px] pt-1 leading-snug ${
+                        maxSteps <= resumeCurrentStep
+                          ? 'text-rose-300'
+                          : maxSteps - resumeCurrentStep < 3000
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      {maxSteps <= resumeCurrentStep ? (
+                        <>
+                          Ziel-Step ({formatNumberDe(maxSteps)}) muss größer als aktueller Step (
+                          {formatNumberDe(resumeCurrentStep)}) sein.
+                        </>
+                      ) : maxSteps - resumeCurrentStep < 3000 ? (
+                        <>
+                          Resume: Step {formatNumberDe(resumeCurrentStep)} →{' '}
+                          {formatNumberDe(maxSteps)} (+
+                          {formatNumberDe(maxSteps - resumeCurrentStep)} Steps). Tipp: Kleine
+                          Rest-Ziele bremsen die Lernrate stark ab – fürs Weiterlernen lieber direkt
+                          dein echtes Endziel (z. B. 25.000–30.000) setzen und bei Bedarf sauber
+                          stoppen.
+                        </>
+                      ) : (
+                        <>
+                          Resume: Step {formatNumberDe(resumeCurrentStep)} →{' '}
+                          {formatNumberDe(maxSteps)} (+
+                          {formatNumberDe(maxSteps - resumeCurrentStep)} zusätzliche Steps · frischer
+                          Song-Mix aktiv)
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1083,7 +1243,9 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                   </div>
                 </div>
                 <div className="p-2.5 rounded bg-[#14181e] border border-[#252c37]">
-                  <div className="text-[11px] text-[#828e9f]">Durchsatz</div>
+                  <div className="text-[11px] text-[#828e9f]">
+                    Durchsatz{displayedStatus?.fill_ratio_pct ? ` · Füllgrad ${displayedStatus.fill_ratio_pct.toFixed(0)}%` : ''}
+                  </div>
                   <div className="text-lg font-mono font-semibold text-white tabular-nums mt-0.5">
                     {displayedStatus?.tokens_per_sec
                       ? `${formatNumberDe(displayedStatus.tokens_per_sec)}`
@@ -1092,7 +1254,9 @@ export const TrainingTab: React.FC<TrainingTabProps> = ({
                   </div>
                 </div>
                 <div className="p-2.5 rounded bg-[#14181e] border border-[#252c37]">
-                  <div className="text-[11px] text-[#828e9f]">Modell</div>
+                  <div className="text-[11px] text-[#828e9f]">
+                    Modell{displayedStatus?.epochs_seen !== undefined ? ` · Epoche ${displayedStatus.epochs_seen.toFixed(2)}` : ''}
+                  </div>
                   <div className="text-lg font-mono font-semibold text-white tabular-nums mt-0.5">
                     {formatParams(displayedStatus?.param_count ?? 0)}
                     <span className="text-[10.5px] font-normal text-[#7f8a9a] ml-1">

@@ -17,6 +17,7 @@ from .library_analyzer import (
     infer_genre_from_path,
     parse_bpm_from_text,
     parse_key_from_text,
+    should_skip_directory,
 )
 from .tokenizer import (
     VOICE_LABELS_DE,
@@ -316,8 +317,8 @@ def scan_dataset_folder(raw_dir: str | Path) -> dict[str, Any]:
 
     root_str = str(root)
     for dirpath, dirnames, filenames in os.walk(root_str):
-        # Backup-/Aussortiert-Ordner direkt beim Abstieg auslassen
-        dirnames[:] = [d for d in dirnames if not d.startswith("_") and not d.startswith(".")]
+        # Backup-/Aussortiert-Ordner direkt beim Abstieg auslassen (musikalische "_Kit"-Ordner behalten!)
+        dirnames[:] = [d for d in dirnames if not should_skip_directory(d)]
         for fname in filenames:
             low = fname.lower()
             if low.endswith(".mid") or low.endswith(".midi"):

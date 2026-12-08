@@ -128,6 +128,9 @@ class TrainingManager:
         preset: str = "mini",
         context_len: int = 1024,
         batch_size: int = 16,
+        grad_accum_steps: int = 1,
+        pack_sequences: bool = True,
+        curated_boost: float = 2.0,
         max_steps: int = 1500,
         learning_rate: float = 3e-4,
         transpose_range: int = 5,
@@ -158,6 +161,7 @@ class TrainingManager:
         if stop_sig.exists():
             stop_sig.unlink()
 
+        eff_max_steps = max(10, min(500_000, int(max_steps)))
         run_config: dict[str, Any] = {
             "run_name": clean_run,
             "snapshot_name": snapshot_name,
@@ -169,10 +173,13 @@ class TrainingManager:
             "dropout": float(preset_info["dropout"]),
             "context_len": max(128, min(4096, int(context_len))),
             "batch_size": max(1, min(128, int(batch_size))),
-            "max_steps": max(10, min(500_000, int(max_steps))),
+            "grad_accum_steps": max(1, min(32, int(grad_accum_steps))),
+            "pack_sequences": bool(pack_sequences),
+            "curated_boost": max(1.0, min(5.0, float(curated_boost))),
+            "max_steps": eff_max_steps,
             "learning_rate": float(learning_rate),
             "weight_decay": 0.05,
-            "warmup_steps": min(80, max(10, int(max_steps) // 10)),
+            "warmup_steps": min(500, max(20, eff_max_steps // 20)),
             "transpose_range": max(0, min(6, int(transpose_range))),
             "eval_every": max(10, min(2000, int(eval_every))),
             "save_every": max(25, min(5000, int(save_every))),
