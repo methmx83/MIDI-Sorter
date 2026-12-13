@@ -385,6 +385,23 @@ export interface TrainingRunsListResponse {
 // ---------------------------------------------------------------------------
 
 export type GeneratorPlayMode = 'poly' | 'melodic' | 'chords' | 'mono';
+export type GeneratorDrumsMode = 'auto' | 'yes' | 'no';
+export type GeneratorSeedMode = 'continue' | 'expand';
+
+export interface GeneratedQualitySummary {
+  score: number;
+  bars_achieved: number;
+  bars_target: number;
+  active_voices: number;
+  expected_voices: number;
+  key_fit_pct: number | null;
+  unique_gen_bars: number;
+  adjacent_same_bars: number;
+  unique_velocities: number;
+  max_consec_same_pitch: number;
+  candidates_evaluated?: number;
+  candidate_scores?: number[];
+}
 
 export interface GenerationOptionItem {
   token: string;
@@ -413,6 +430,8 @@ export interface GeneratedMidiItem {
     allowed_voices?: string[];
     auto_selected_voices?: string[];
     play_mode?: GeneratorPlayMode | string;
+    include_drums?: GeneratorDrumsMode | string;
+    seed_mode?: GeneratorSeedMode | string | null;
     min_pitch?: number;
     max_pitch?: number;
     scale_lock?: boolean;
@@ -426,8 +445,10 @@ export interface GeneratedMidiItem {
     top_p?: number;
     top_k?: number;
     repetition_penalty?: number;
+    num_candidates?: number;
     seed?: number | null;
   };
+  quality?: GeneratedQualitySummary;
   stats: {
     generated_tokens?: number;
     bars?: number;
@@ -467,6 +488,7 @@ export interface GenerateOptionsResponse {
   };
   runs: TrainingRunSummary[];
   trained_tokens_by_run?: Record<string, string[]>;
+  header_token_counts_by_run?: Record<string, Record<string, number>>;
   generated: GeneratedMidiItem[];
   seed_songs: Array<{ label: string; path: string }>;
 }

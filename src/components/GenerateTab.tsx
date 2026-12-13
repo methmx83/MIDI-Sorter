@@ -27,7 +27,9 @@ import type { MidiFileEntry } from '../types/midi';
 import type {
   GenerateOptionsResponse,
   GeneratedMidiItem,
+  GeneratorDrumsMode,
   GeneratorPlayMode,
+  GeneratorSeedMode,
   UploadedSeedMidiInfo,
 } from '../types/ml';
 import { downloadMidiBuffer } from '../utils/fileSystem';
@@ -63,6 +65,7 @@ interface QuickPreset {
   voiceFocus?: string;
   customVoices?: string[];
   playMode: GeneratorPlayMode;
+  includeDrums?: GeneratorDrumsMode;
   typeToken: string;
   tierToken: string;
   genreToken: string;
@@ -74,6 +77,55 @@ interface QuickPreset {
 }
 
 const QUICK_PRESETS: QuickPreset[] = [
+  {
+    id: 'trap_kit',
+    label: 'Trap Mehrspur-Kit',
+    sub: 'Auto-Kit inkl. Drums',
+    arrangementMode: 'full',
+    playMode: 'poly',
+    includeDrums: 'yes',
+    typeToken: 'TYPE_KIT_ARRANGEMENT',
+    tierToken: 'TIER_CURATED',
+    genreToken: 'GENRE_TRAP',
+    moodTokens: [],
+    tempoBpm: 135,
+    targetBars: 8,
+    minPitch: 24,
+    maxPitch: 84,
+  },
+  {
+    id: 'cinematic_kit',
+    label: 'Cinematic Kit',
+    sub: 'Auto-Mehrspur-Arrangement',
+    arrangementMode: 'full',
+    playMode: 'poly',
+    includeDrums: 'auto',
+    typeToken: 'TYPE_KIT_ARRANGEMENT',
+    tierToken: 'TIER_CURATED',
+    genreToken: 'GENRE_CINEMATIC',
+    moodTokens: [],
+    tempoBpm: 100,
+    targetBars: 12,
+    minPitch: 24,
+    maxPitch: 84,
+  },
+  {
+    id: 'orchestral_combo',
+    label: 'Orchester-Skizze',
+    sub: 'Strings + Brass + Bass',
+    arrangementMode: 'custom',
+    customVoices: ['VOICE_STRINGS_SHORT', 'VOICE_STRINGS_LONG', 'VOICE_BRASS_LONG', 'VOICE_BASS'],
+    playMode: 'poly',
+    includeDrums: 'no',
+    typeToken: 'TYPE_SYMPHONY',
+    tierToken: 'TIER_LIBRARY',
+    genreToken: 'GENRE_ORCHESTRAL',
+    moodTokens: [],
+    tempoBpm: 95,
+    targetBars: 12,
+    minPitch: 24,
+    maxPitch: 84,
+  },
   {
     id: 'trap_melody',
     label: 'Trap Melodie + Akkorde',
@@ -88,52 +140,6 @@ const QUICK_PRESETS: QuickPreset[] = [
     tempoBpm: 130,
     targetBars: 8,
     minPitch: 36,
-    maxPitch: 84,
-  },
-  {
-    id: 'trap_kit',
-    label: 'Dark Trap Kit',
-    sub: 'Auto-Mehrspur-Kit',
-    arrangementMode: 'full',
-    playMode: 'poly',
-    typeToken: 'TYPE_KIT_ARRANGEMENT',
-    tierToken: 'TIER_CURATED',
-    genreToken: 'GENRE_TRAP',
-    moodTokens: ['MOOD_DARK'],
-    tempoBpm: 135,
-    targetBars: 12,
-    minPitch: 24,
-    maxPitch: 84,
-  },
-  {
-    id: 'cinematic_kit',
-    label: 'Cinematic Kit',
-    sub: 'Auto-Mehrspur-Kit',
-    arrangementMode: 'full',
-    playMode: 'poly',
-    typeToken: 'TYPE_KIT_ARRANGEMENT',
-    tierToken: 'TIER_CURATED',
-    genreToken: 'GENRE_CINEMATIC',
-    moodTokens: ['MOOD_DARK', 'MOOD_EPIC'],
-    tempoBpm: 100,
-    targetBars: 12,
-    minPitch: 24,
-    maxPitch: 84,
-  },
-  {
-    id: 'orchestral_combo',
-    label: 'Orchester-Skizze',
-    sub: 'Strings + Brass + Bass',
-    arrangementMode: 'custom',
-    customVoices: ['VOICE_STRINGS_SHORT', 'VOICE_STRINGS_LONG', 'VOICE_BRASS_LONG', 'VOICE_BASS'],
-    playMode: 'poly',
-    typeToken: 'TYPE_SYMPHONY',
-    tierToken: 'TIER_LIBRARY',
-    genreToken: 'GENRE_ORCHESTRAL',
-    moodTokens: ['MOOD_DRAMATIC'],
-    tempoBpm: 95,
-    targetBars: 12,
-    minPitch: 24,
     maxPitch: 84,
   },
   {
@@ -162,7 +168,7 @@ const QUICK_PRESETS: QuickPreset[] = [
     typeToken: 'TYPE_MELODY_LOOP',
     tierToken: 'TIER_LIBRARY',
     genreToken: 'GENRE_TRAP',
-    moodTokens: ['MOOD_DARK'],
+    moodTokens: [],
     tempoBpm: 130,
     targetBars: 8,
     minPitch: 36,
@@ -282,6 +288,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     'VOICE_KEYS_PIANO',
   ]);
   const [playMode, setPlayMode] = useState<GeneratorPlayMode>('poly');
+  const [includeDrums, setIncludeDrums] = useState<GeneratorDrumsMode>('auto');
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
 
   // 2. Trigger-Prompt Tokens (ohne untrainierte Geister-Tokens als Default!)
@@ -306,12 +313,15 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
   const [seedUploadError, setSeedUploadError] = useState<string | null>(null);
   const [seedDragOver, setSeedDragOver] = useState<boolean>(false);
   const [seedBars, setSeedBars] = useState<number>(4);
+  const [seedMode, setSeedMode] = useState<GeneratorSeedMode>('expand');
   const seedFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const hasActiveSeed = Boolean(uploadedSeed);
+  const isSeedContinueLocked = hasActiveSeed && seedMode === 'continue';
 
   // 5. Sampling-Parameter
-  const [targetBars, setTargetBars] = useState<number>(12);
+  const [targetBars, setTargetBars] = useState<number>(8);
+  const [numCandidates, setNumCandidates] = useState<number>(3);
   const [temperature, setTemperature] = useState<number>(0.90);
   const [topP, setTopP] = useState<number>(0.92);
   const [topK, setTopK] = useState<number>(48);
@@ -422,6 +432,13 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     return Array.isArray(list) && list.length > 0 ? new Set(list) : null;
   }, [data, checkpointPath, checkpoints]);
 
+  const activeHeaderTokenCounts = useMemo<Record<string, number> | null>(() => {
+    if (!data?.header_token_counts_by_run || !checkpointPath) return null;
+    const match = checkpoints.find((ck) => ck.path === checkpointPath);
+    if (!match) return null;
+    return data.header_token_counts_by_run[match.runName] ?? null;
+  }, [data, checkpointPath, checkpoints]);
+
   const isTokenTrained = useCallback(
     (tok: string): boolean => {
       if (!activeTrainedTokens || !tok) return true;
@@ -445,6 +462,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     if (preset.voiceFocus) setVoiceFocus(preset.voiceFocus);
     if (preset.customVoices) setCustomVoices(preset.customVoices);
     setPlayMode(preset.playMode);
+    if (preset.includeDrums) setIncludeDrums(preset.includeDrums);
     setTypeToken(preset.typeToken);
     setTierToken(preset.tierToken);
     setGenreToken(preset.genreToken);
@@ -463,7 +481,55 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     setActivePresetId(null);
     setArrangementMode(mode);
     if (mode !== 'single' && playMode === 'mono') {
-      setPlayMode('melodic');
+      setPlayMode('poly');
+    }
+    const isOrch = genreToken === 'GENRE_ORCHESTRAL' || genreToken === 'GENRE_CLASSICAL';
+    if (mode === 'full' || mode === 'custom') {
+      if (
+        typeToken === 'TYPE_MELODY_LOOP' ||
+        typeToken === 'TYPE_RHYTHM_LOOP' ||
+        typeToken === 'TYPE_INSTRUMENT_PHRASE' ||
+        !typeToken
+      ) {
+        setTypeToken(isOrch ? 'TYPE_SYMPHONY' : 'TYPE_KIT_ARRANGEMENT');
+        setTierToken(isOrch ? 'TIER_LIBRARY' : 'TIER_CURATED');
+      }
+      if (hasActiveSeed) {
+        setSeedMode('expand');
+      }
+    } else if (mode === 'single') {
+      if (typeToken === 'TYPE_KIT_ARRANGEMENT' || typeToken === 'TYPE_SYMPHONY') {
+        setTypeToken(voiceFocus === 'VOICE_DRUMS_PERC' ? 'TYPE_RHYTHM_LOOP' : 'TYPE_MELODY_LOOP');
+        setTierToken('TIER_LIBRARY');
+      }
+    }
+  };
+
+  const handleTypeTokenChange = (nextType: string) => {
+    setActivePresetId(null);
+    setTypeToken(nextType);
+    if (nextType === 'TYPE_KIT_ARRANGEMENT' || nextType === 'TYPE_SYMPHONY') {
+      if (arrangementMode === 'single') {
+        setArrangementMode('full');
+        if (playMode === 'mono') setPlayMode('poly');
+      }
+      if (nextType === 'TYPE_KIT_ARRANGEMENT') {
+        setTierToken('TIER_CURATED');
+      } else {
+        setTierToken('TIER_LIBRARY');
+      }
+    } else if (
+      nextType === 'TYPE_MELODY_LOOP' ||
+      nextType === 'TYPE_RHYTHM_LOOP' ||
+      nextType === 'TYPE_INSTRUMENT_PHRASE'
+    ) {
+      if (arrangementMode === 'full') {
+        setArrangementMode('single');
+      }
+      if (nextType === 'TYPE_RHYTHM_LOOP') {
+        setVoiceFocus('VOICE_DRUMS_PERC');
+      }
+      setTierToken('TIER_LIBRARY');
     }
   };
 
@@ -489,8 +555,36 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
   // Live-Vorschau der exakten Start-Tokens, die das Modell gleich liest!
   const livePromptTokens = useMemo(() => {
     if (uploadedSeed) {
+      if (seedMode === 'expand') {
+        const expType =
+          typeToken === 'TYPE_SYMPHONY' || typeToken === 'TYPE_KIT_ARRANGEMENT'
+            ? typeToken
+            : genreToken === 'GENRE_ORCHESTRAL' || genreToken === 'GENRE_CLASSICAL'
+            ? 'TYPE_SYMPHONY'
+            : 'TYPE_KIT_ARRANGEMENT';
+        const toks: string[] = [
+          `[SEED-AUSBAU: ${uploadedSeed.filename} · ${seedBars} T.]`,
+          expType,
+          genreToken,
+          uploadedSeed.key_token || keyToken,
+        ];
+        if (arrangementMode === 'single') {
+          toks.push(`+ ${voiceFocus.replace('VOICE_', 'HAS_')}`);
+        } else if (arrangementMode === 'custom') {
+          for (const v of customVoices) toks.push(`+ ${v.replace('VOICE_', 'HAS_')}`);
+        } else {
+          toks.push(
+            includeDrums === 'yes'
+              ? '[+ AUTO-KIT inkl. DRUMS]'
+              : includeDrums === 'no'
+              ? '[+ AUTO-KIT ohne DRUMS]'
+              : '[+ AUTO-KIT]'
+          );
+        }
+        return toks;
+      }
       return [
-        `[SEED: ${uploadedSeed.filename} · erste ${seedBars} Takte · ${uploadedSeed.key_label}${
+        `[SEED FORTSETZEN: ${uploadedSeed.filename} · erste ${seedBars} Takte · ${uploadedSeed.key_label}${
           uploadedSeed.tempo_bpm ? ` · ${uploadedSeed.tempo_bpm} BPM` : ''
         }]`,
       ];
@@ -504,7 +598,13 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     } else if (arrangementMode === 'custom') {
       for (const v of customVoices) toks.push(v.replace('VOICE_', 'HAS_'));
     } else {
-      toks.push('[AUTO-BESETZUNG: HAS_*]');
+      toks.push(
+        includeDrums === 'yes'
+          ? '[AUTO-KIT + DRUMS]'
+          : includeDrums === 'no'
+          ? '[AUTO-KIT ohne DRUMS]'
+          : '[AUTO-KIT: 3–6 Stimmen]'
+      );
     }
     if (sectionToken) toks.push(sectionToken);
     toks.push('BAR');
@@ -514,6 +614,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     return toks;
   }, [
     uploadedSeed,
+    seedMode,
     seedBars,
     typeToken,
     tierToken,
@@ -526,6 +627,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     arrangementMode,
     voiceFocus,
     customVoices,
+    includeDrums,
   ]);
 
   const uploadSeedBuffer = useCallback(async (filename: string, buffer: ArrayBuffer) => {
@@ -536,6 +638,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
       const info = await uploadSeedMidi(filename, b64);
       setUploadedSeed(info);
       setSeedPanelOpen(true);
+      setSeedMode(arrangementMode === 'single' ? 'continue' : 'expand');
       const maxAllowed = Math.min(16, Math.max(1, info.total_bars));
       setSeedBars(Math.min(4, maxAllowed));
     } catch (err) {
@@ -545,7 +648,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
     } finally {
       setUploadingSeed(false);
     }
-  }, []);
+  }, [arrangementMode]);
 
   const handleSeedFileSelected = async (file: File | null | undefined) => {
     if (!file) return;
@@ -604,6 +707,9 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             : arrangementMode !== 'single' && playMode === 'mono'
             ? 'melodic'
             : playMode,
+        include_drums: includeDrums,
+        seed_mode: uploadedSeed ? seedMode : 'continue',
+        num_candidates: numCandidates,
         min_pitch: minPitch,
         max_pitch: maxPitch,
         scale_lock: scaleLock,
@@ -880,9 +986,39 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             )}
 
             {arrangementMode === 'full' && (
-              <div className="px-2.5 py-1.5 rounded bg-[#10161e] border border-[#243243] text-[10.5px] text-[#9cb5cf]">
-                Das Modell wählt passend zu Typ &amp; Genre selbst 3–6 Instrumente (z. B. Piano +
-                Strings + Bass + Drums) und spielt sie sauber getrennt aus.
+              <div className="p-2.5 rounded bg-[#10161e] border border-[#243243] space-y-2 text-[10.5px] text-[#9cb5cf]">
+                <div>
+                  Das Modell wählt passend zu Typ &amp; Genre selbst 3–6 Instrumente und sorgt
+                  dafür, dass <strong>alle gewählten Spuren aktiv spielen</strong>.
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#1e2a39]">
+                  <span className="text-[10.5px] text-[#8fa5bd]">Drums im Auto-Kit:</span>
+                  <div className="inline-flex rounded overflow-hidden border border-[#2c3c4f]">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto' },
+                        { id: 'yes', label: 'Mit Drums' },
+                        { id: 'no', label: 'Ohne' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setActivePresetId(null);
+                          setIncludeDrums(opt.id);
+                        }}
+                        className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                          includeDrums === opt.id
+                            ? 'bg-[#2a4a68] text-white'
+                            : 'bg-[#121821] text-[#899bb0] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -943,6 +1079,30 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             )}
           </div>
 
+          {/* Prominentes Banner, sobald ein Start-Seed aktiv ist (auch wenn Punkt 5 zugeklappt ist!) */}
+          {uploadedSeed && (
+            <div className="px-2.5 py-2 rounded-lg bg-emerald-950/40 border border-emerald-700/60 flex items-center justify-between gap-2 text-[11px]">
+              <div className="min-w-0">
+                <div className="font-semibold text-emerald-200 truncate">
+                  Start-Seed aktiv ({seedMode === 'expand' ? 'Mehrspur-Ausbau' : 'Fortsetzen'}):{' '}
+                  <span className="font-mono">{uploadedSeed.filename}</span>
+                </div>
+                <div className="text-[10px] text-emerald-300/80">
+                  {seedMode === 'expand'
+                    ? 'Tonart, Tempo & Taktart kommen vom Seed — Besetzung, Typ & Genre steuerst du frei.'
+                    : 'Alle Prompt-Werte kommen direkt vom Seed (zum freien Komponieren einfach entfernen).'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleClearSeed}
+                className="px-2 py-1 rounded text-[10px] font-medium bg-[#18222a] hover:bg-rose-950/60 border border-emerald-700/50 text-emerald-100 hover:text-rose-200 shrink-0"
+              >
+                Entfernen
+              </button>
+            </div>
+          )}
+
           {/* 3. Trigger-Prompt (echte Modell-Tokens) */}
           <div className="p-3 rounded-lg bg-[#14181f] border border-[#272f3b] space-y-2.5">
             <span className="font-medium text-[#d4dce7] block">
@@ -953,9 +1113,9 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Format / Typ (v2)</span>
                 <select
-                  disabled={hasActiveSeed}
+                  disabled={isSeedContinueLocked}
                   value={typeToken}
-                  onChange={(e) => setTypeToken(e.target.value)}
+                  onChange={(e) => handleTypeTokenChange(e.target.value)}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
                 >
                   <option value="">Automatisch / Ohne Typ</option>
@@ -970,7 +1130,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Qualitäts-Fokus (v2)</span>
                 <select
-                  disabled={hasActiveSeed}
+                  disabled={isSeedContinueLocked}
                   value={tierToken}
                   onChange={(e) => setTierToken(e.target.value)}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
@@ -987,9 +1147,12 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <label className="space-y-1 block">
                 <span className="text-[11px] text-[#9aa5b5]">Genre</span>
                 <select
-                  disabled={hasActiveSeed}
+                  disabled={isSeedContinueLocked}
                   value={genreToken}
-                  onChange={(e) => setGenreToken(e.target.value)}
+                  onChange={(e) => {
+                    setActivePresetId(null);
+                    setGenreToken(e.target.value);
+                  }}
                   className="w-full px-2 py-1.5 rounded bg-[#101318] border border-[#2f3744] text-[#e5ecf5] disabled:opacity-45"
                 >
                   {(data?.options.genres ?? []).map((g) => (
@@ -1001,7 +1164,9 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               </label>
 
               <label className="space-y-1 block">
-                <span className="text-[11px] text-[#9aa5b5]">Tonart</span>
+                <span className="text-[11px] text-[#9aa5b5]">
+                  Tonart {hasActiveSeed ? '(vom Seed)' : ''}
+                </span>
                 <select
                   disabled={hasActiveSeed}
                   value={keyToken}
@@ -1034,7 +1199,9 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               </label>
 
               <label className="space-y-1 block">
-                <span className="text-[11px] text-[#9aa5b5]">Taktart</span>
+                <span className="text-[11px] text-[#9aa5b5]">
+                  Taktart {hasActiveSeed ? '(vom Seed)' : ''}
+                </span>
                 <select
                   disabled={hasActiveSeed}
                   value={timeSigToken}
@@ -1052,7 +1219,9 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
             <label className="space-y-1 block">
               <div className="flex justify-between text-[11px]">
-                <span className="text-[#9aa5b5]">Tempo</span>
+                <span className="text-[#9aa5b5]">
+                  Tempo {hasActiveSeed ? '(vom Seed)' : ''}
+                </span>
                 <span className="font-mono text-[#7cc4f0] font-semibold">{tempoBpm} BPM</span>
               </div>
               <input
@@ -1067,45 +1236,55 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               />
             </label>
 
-            {/* Moods (nur im gewählten Modell trainierte Moods aktiv) */}
+            {/* Moods (mit echten Trainings-Zahlen & Warnung bei schwach trainierten Moods) */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#9aa5b5]">Stimmung / Moods (max. 3)</span>
+                <span className="text-[#9aa5b5]">Stimmung / Moods (optional, max. 3)</span>
                 <span className="text-[#768294]">{moodTokens.length}/3</span>
               </div>
               <div className="flex flex-wrap gap-1">
                 {(data?.options.moods ?? []).map((m) => {
                   const trained = isTokenTrained(m.token);
+                  const count = activeHeaderTokenCounts ? activeHeaderTokenCounts[m.token] ?? 0 : null;
+                  const isWeak = trained && count !== null && count > 0 && count < 100;
                   const active = moodTokens.includes(m.token);
                   return (
                     <button
                       key={m.token}
                       type="button"
-                      disabled={hasActiveSeed || !trained}
+                      disabled={isSeedContinueLocked || !trained}
                       title={
-                        trained
-                          ? m.label
-                          : `„${m.label}“ wurde in diesem Modell nicht trainiert`
+                        !trained
+                          ? `„${m.label}“ wurde in diesem Modell nicht trainiert`
+                          : isWeak
+                          ? `Schwach trainiert (nur ${count} Trainings-Songs) – kann Ergebnisse verschlechtern!`
+                          : count !== null
+                          ? `${m.label} (${count.toLocaleString('de-DE')} Trainings-Songs)`
+                          : m.label
                       }
                       onClick={() => toggleMood(m.token)}
                       className={`px-2 py-0.5 rounded text-[10.5px] border transition-colors ${
                         !trained
                           ? 'bg-[#0e1116] border-[#1f2530] text-[#4c5563] line-through cursor-not-allowed opacity-55'
                           : active
-                          ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white disabled:opacity-45'
+                          ? isWeak
+                            ? 'bg-amber-950/75 border-amber-500/80 text-amber-100 disabled:opacity-45'
+                            : 'bg-[#21364b] border-[#5eb1e6]/80 text-white disabled:opacity-45'
+                          : isWeak
+                          ? 'bg-[#17140f] border-amber-800/50 text-amber-300/80 hover:border-amber-500/70 disabled:opacity-45'
                           : 'bg-[#10141a] border-[#28303c] text-[#8d99a8] hover:text-white disabled:opacity-45'
                       }`}
                     >
                       {m.label}
+                      {isWeak && count !== null ? ` (${count})` : ''}
                     </button>
                   );
                 })}
               </div>
-              {genreToken === 'GENRE_TRAP' && moodTokens.length > 0 && typeToken === 'TYPE_MELODY_LOOP' && (
-                <p className="text-[10px] text-[#88a3be] pt-0.5">
-                  Tipp: Bei Trap hat das Modell <strong>ohne Moods</strong> die größte Melodie-Auswahl (~1.100 Loops). Mit Spielstil „Akkorde + Melodie“ bleiben aber auch Moods bewegt.
-                </p>
-              )}
+              <p className="text-[10px] text-[#7c8a9c] pt-0.5">
+                Tipp: <strong>Ohne Mood</strong> nutzt das Modell 100 % seiner Daten (meist bestes
+                Ergebnis). Gelbe Moods haben unter 100 Trainings-Songs.
+              </p>
             </div>
           </div>
 
@@ -1296,6 +1475,41 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                       </button>
                     </div>
 
+                    {/* Seed-Verhalten: Nur fortsetzen vs. Mehrspur-Kit drumherum bauen */}
+                    <div className="space-y-1">
+                      <span className="text-[10.5px] text-[#9aa5b5] block">Wie soll der Seed genutzt werden?</span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSeedMode('expand')}
+                          className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                            seedMode === 'expand'
+                              ? 'bg-emerald-950/65 border-emerald-500/75 text-white'
+                              : 'bg-[#11151b] border-[#29313d] text-[#8f9baa] hover:text-white'
+                          }`}
+                        >
+                          <div className="font-semibold text-[10.5px]">Mehrspur-Ausbau</div>
+                          <div className="text-[9.5px] text-[#8aa0b5] truncate">
+                            Seed + Kit / weitere Spuren
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSeedMode('continue')}
+                          className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                            seedMode === 'continue'
+                              ? 'bg-[#21364b] border-[#5eb1e6]/80 text-white'
+                              : 'bg-[#11151b] border-[#29313d] text-[#8f9baa] hover:text-white'
+                          }`}
+                        >
+                          <div className="font-semibold text-[10.5px]">Nur fortsetzen</div>
+                          <div className="text-[9.5px] text-[#8aa0b5] truncate">
+                            Gleiche Spur weiterspinnen
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="space-y-1">
                       <div className="flex justify-between text-[11px]">
                         <span className="text-[#9aa5b5]">Übernommene Start-Takte</span>
@@ -1383,6 +1597,43 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                 Niedrig (<code>0.7–0.85</code>) = ruhig &amp; harmonisch · Hoch (
                 <code>1.0–1.2</code>) = wilder &amp; riskanter.
               </p>
+            </div>
+
+            {/* Qualitäts-Auswahl (Best-of-3) */}
+            <div className="space-y-1.5 pt-1 border-t border-[#222934]">
+              <span className="text-[11px] font-medium text-[#d4dce7] block">
+                Qualitäts-Auswahl
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setNumCandidates(3)}
+                  className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                    numCandidates === 3
+                      ? 'bg-[#1f364d] border-[#5eb1e6]/80 text-white'
+                      : 'bg-[#10141a] border-[#28303c] text-[#8d99a8] hover:text-white'
+                  }`}
+                >
+                  <div className="font-semibold text-[10.5px]">Beste aus 3 (Empfohlen)</div>
+                  <div className="text-[9.5px] text-[#7e8a9a] truncate">
+                    Prüft Spuren, Tonart &amp; Abwechslung
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNumCandidates(1)}
+                  className={`px-2 py-1.5 rounded border text-left transition-colors ${
+                    numCandidates === 1
+                      ? 'bg-[#1f364d] border-[#5eb1e6]/80 text-white'
+                      : 'bg-[#10141a] border-[#28303c] text-[#8d99a8] hover:text-white'
+                  }`}
+                >
+                  <div className="font-semibold text-[10.5px]">Schnell (1 Wurf)</div>
+                  <div className="text-[9.5px] text-[#7e8a9a] truncate">
+                    Einzelner direkter Durchlauf
+                  </div>
+                </button>
+              </div>
             </div>
 
             {/* Erweiterte Sampling-Regler (Top-P, Top-K, Repetition Penalty, Seed) */}
@@ -1508,12 +1759,16 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             {generating ? (
               <>
                 <RefreshCw className="w-4 h-4 animate-spin" />
-                Komponiere auf RTX 5090…
+                {numCandidates > 1
+                  ? `Prüfe ${numCandidates} Ideen auf RTX 5090…`
+                  : 'Komponiere auf RTX 5090…'}
               </>
             ) : (
               <>
                 <Sparkles className="w-4 h-4" />
-                Neue MIDI generieren
+                {numCandidates > 1
+                  ? `Neue MIDI generieren (Beste aus ${numCandidates})`
+                  : 'Neue MIDI generieren'}
               </>
             )}
           </button>
@@ -1576,6 +1831,21 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                           {item.stats.track_count ?? '?'} Spur
                           {(item.stats.track_count ?? 0) === 1 ? '' : 'en'}
                         </span>
+                        {item.quality && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className="font-mono text-emerald-300"
+                              title={
+                                item.quality.candidate_scores
+                                  ? `Kandidaten-Scores: ${item.quality.candidate_scores.join(' / ')}`
+                                  : undefined
+                              }
+                            >
+                              {Math.round(item.quality.score)}/100
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                     <button
@@ -1628,6 +1898,28 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                       activeGenMeta.prompt.play_mode}
                   </span>
                 )}
+              {activeGenMeta.quality && (
+                <span
+                  className="px-1.5 py-0.5 rounded bg-emerald-950/75 border border-emerald-600/60 font-mono text-[10.5px] text-emerald-200"
+                  title={
+                    activeGenMeta.quality.candidate_scores
+                      ? `Bewertung: ${activeGenMeta.quality.score}/100 (Kandidaten: ${activeGenMeta.quality.candidate_scores.join(', ')}) · ${activeGenMeta.quality.unique_gen_bars}/${activeGenMeta.quality.bars_achieved} verschiedene Takte · ${activeGenMeta.quality.unique_velocities} Dynamik-Stufen`
+                      : undefined
+                  }
+                >
+                  Qualität {Math.round(activeGenMeta.quality.score)}/100
+                  {activeGenMeta.quality.candidates_evaluated &&
+                  activeGenMeta.quality.candidates_evaluated > 1
+                    ? ` (Beste aus ${activeGenMeta.quality.candidates_evaluated})`
+                    : ''}
+                  {' · '}
+                  {activeGenMeta.quality.active_voices}/{activeGenMeta.quality.expected_voices}{' '}
+                  Spuren
+                  {activeGenMeta.quality.key_fit_pct !== null
+                    ? ` · ${activeGenMeta.quality.key_fit_pct}% Tonart`
+                    : ''}
+                </span>
+              )}
               {activeGenMeta.stats.generation_time_sec !== undefined && (
                 <span className="text-[11px] font-mono text-[#8894a6] ml-1">
                   · {activeGenMeta.stats.generation_time_sec}s · Temp{' '}

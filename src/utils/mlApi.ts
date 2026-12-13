@@ -4,7 +4,9 @@ import type {
   DatasetSnapshotManifest,
   GenerateOptionsResponse,
   GeneratedMidiItem,
+  GeneratorDrumsMode,
   GeneratorPlayMode,
+  GeneratorSeedMode,
   GpuTelemetryResponse,
   MlConfigResponse,
   MlHealthResponse,
@@ -236,6 +238,9 @@ export async function generateMidiFromModel(params: {
   voice_focus?: string | null;
   allowed_voices?: string[] | null;
   play_mode?: GeneratorPlayMode;
+  include_drums?: GeneratorDrumsMode;
+  seed_mode?: GeneratorSeedMode;
+  num_candidates?: number;
   min_pitch?: number;
   max_pitch?: number;
   scale_lock?: boolean;

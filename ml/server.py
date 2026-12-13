@@ -28,6 +28,7 @@ from .generator import (
     delete_generated_midi,
     generate_midi_from_checkpoint,
     get_generation_options,
+    get_header_token_counts_by_run,
     get_trained_tokens_by_run,
     list_generated_midis,
     save_uploaded_seed_midi,
@@ -148,6 +149,9 @@ class GenerateMidiRequest(BaseModel):
     voice_focus: str | None = Field(default=None)
     allowed_voices: list[str] | None = Field(default=None)
     play_mode: str = Field(default="poly")  # poly | melodic | chords | mono
+    include_drums: str = Field(default="auto")  # auto | yes | no
+    seed_mode: str = Field(default="continue")  # continue | expand
+    num_candidates: int = Field(default=1, ge=1, le=4)
     min_pitch: int = Field(default=24, ge=0, le=115)
     max_pitch: int = Field(default=96, ge=12, le=127)
     scale_lock: bool = Field(default=False)
@@ -411,6 +415,7 @@ def api_generate_options() -> dict[str, Any]:
         "options": get_generation_options(),
         "runs": runs,
         "trained_tokens_by_run": get_trained_tokens_by_run(runs),
+        "header_token_counts_by_run": get_header_token_counts_by_run(runs),
         "generated": list_generated_midis(cfg.evaluation_dir),
         "seed_songs": [],
     }
@@ -446,6 +451,9 @@ def api_generate_midi(req: GenerateMidiRequest) -> dict[str, Any]:
             voice_focus=req.voice_focus,
             allowed_voices=req.allowed_voices,
             play_mode=req.play_mode,
+            include_drums=req.include_drums,
+            seed_mode=req.seed_mode,
+            num_candidates=req.num_candidates,
             min_pitch=req.min_pitch,
             max_pitch=req.max_pitch,
             scale_lock=req.scale_lock,
